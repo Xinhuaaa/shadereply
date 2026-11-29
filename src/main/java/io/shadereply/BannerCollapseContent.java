@@ -11,13 +11,14 @@ final class BannerCollapseContent {
     private final float density;
     private final int[] position = new int[2];
 
-    BannerCollapseContent(View card, View editor, View history, View actions, Rect replyButton) {
+    BannerCollapseContent(View card, View editor, View history, View actions, BannerReplyMotion.ButtonFrame button,
+            BannerReplyMotion replyMotion) {
         this.card = card;
         this.editor = layer(card, editor);
         this.history = layer(card, history);
         this.actions = layer(card, actions);
-        this.replyButton = replyButton;
-        replyMotion = BannerReplyMotion.create(card, editor, replyButton);
+        this.replyButton = button == null ? null : button.bounds();
+        this.replyMotion = replyMotion;
         density = card.getResources().getDisplayMetrics().density;
     }
 
@@ -29,7 +30,7 @@ final class BannerCollapseContent {
             history.apply(1f - fade, -9f * density * fade);
         }
         if (replyMotion != null) {
-            replyMotion.render(1f - progress, 1f - phase(progress, 0.93f, 1f));
+            replyMotion.render(1f - progress, height);
         } else if (editor != null) {
             if (replyButton != null) {
                 editor.morph(card, replyButton, phase(progress, 0f, 0.98f),

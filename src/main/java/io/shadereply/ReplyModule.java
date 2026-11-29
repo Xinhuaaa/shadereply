@@ -261,7 +261,8 @@ public final class ReplyModule extends XposedModule {
     private record Candidate(View row, StatusBarNotification notification, List<ReplyAction> replies) {}
     private record ReplyControl(View anchor, ReplyAction reply) {}
     private record BannerSize(String key, int height) {}
-    private record CompactActions(String key, int width, int height, BannerTemplateTransition.ActionStrip strip) {}
+    private record CompactActions(String key, int width, int height, BannerTemplateTransition.ActionStrip strip,
+            BannerReplyMotion.ButtonFrame button) {}
     private record BannerTemplates(View compact, View expanded, View replyButton, Notification notification,
             BannerTemplateTransition.ActionStrip actions) {}
     private record ShadeReplySwitch(View target, String key, View previous) {}
@@ -628,41 +629,58 @@ public final class ReplyModule extends XposedModule {
     private final class EditorSideSwipe {
         private final float downX, downY;
         private final int slop;
-        private float verticalAnchor, clearDistance;
-        private ReplyBackdrop backdrop;
+        private final int[] position = new int[2];
+        private final int cardLeft;
+        private final View card;
+        private final ReplyBackdrop backdrop;
+        private float verticalAnchor;
+        private boolean swiping;
 
         EditorSideSwipe(View window, MotionEvent down) {
             downX = down.getRawX();
             downY = verticalAnchor = down.getRawY();
             slop = ViewConfiguration.get(window.getContext()).getScaledTouchSlop();
+            ReplyBackdrop candidate = ReplyBackdrop.activeForView(window);
+            View editor = candidate == null ? null : candidate.editorView();
+            View touchCard = editor;
+            if (editor != null && editor.isShown()) {
+                while (!rowType.isInstance(touchCard) && touchCard.getParent() instanceof View parent
+                        && parent != window) touchCard = parent;
+                touchCard.getLocationOnScreen(position);
+                if (downX < position[0] || downX >= position[0] + touchCard.getWidth()
+                        || downY < position[1] || downY >= position[1] + touchCard.getHeight()) touchCard = null;
+            } else {
+                touchCard = null;
+            }
+            card = touchCard;
+            cardLeft = position[0];
+            backdrop = card == null ? null : candidate;
         }
 
-        void move(View window, MotionEvent event) {
+        boolean tracksCard() {
+            return card != null;
+        }
+
+        void move(MotionEvent event) {
             float dx = Math.abs(event.getRawX() - downX);
-            if (backdrop == null) {
+            if (!swiping) {
                 if (dx <= slop) {
                     verticalAnchor = event.getRawY();
                     return;
                 }
                 if (dx <= Math.abs(event.getRawY() - verticalAnchor)) return;
-                ReplyBackdrop candidate = ReplyBackdrop.activeForView(window);
-                View editor = candidate == null ? null : candidate.editorView();
-                if (editor == null || !editor.isShown()) return;
-                View card = editor;
-                while (!rowType.isInstance(card) && card.getParent() instanceof View parent && parent != window)
-                    card = parent;
-                int[] position = new int[2];
-                card.getLocationOnScreen(position);
-                if (downX < position[0] || downX >= position[0] + card.getWidth()
-                        || downY < position[1] || downY >= position[1] + card.getHeight()) return;
-                clearDistance = sidewaysBlurEnd(card);
-                backdrop = candidate;
+                swiping = true;
             }
-            backdrop.setSwipeVisibility(sidewaysBlurVisibility(dx, slop, clearDistance, slop));
+            backdrop.setSwipeVisibility(sidewaysBlurVisibility(dx, slop, sidewaysBlurEnd(card), slop));
         }
 
         void finish() {
-            if (backdrop != null) backdrop.restoreAfterSwipe();
+            if (!swiping) return;
+            backdrop.restoreAfterSwipe(() -> {
+                if (!card.isShown()) return false;
+                card.getLocationOnScreen(position);
+                return Math.abs(position[0] - cardLeft) <= 1;
+            });
         }
     }
 
@@ -670,15 +688,20 @@ public final class ReplyModule extends XposedModule {
         View root = window.getRootView();
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
-            EditorSideSwipe previous = editorSideSwipes.put(root, new EditorSideSwipe(window, event));
+            EditorSideSwipe previous = editorSideSwipes.remove(root);
             if (previous != null) previous.finish();
+            EditorSideSwipe swipe = new EditorSideSwipe(window, event);
+            if (swipe.tracksCard()) editorSideSwipes.put(root, swipe);
         } else if (action == MotionEvent.ACTION_MOVE && event.getPointerCount() == 1) {
             EditorSideSwipe swipe = editorSideSwipes.get(root);
-            if (swipe != null) swipe.move(window, event);
+            if (swipe != null) swipe.move(event);
         } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
                 || action == MotionEvent.ACTION_POINTER_DOWN) {
             EditorSideSwipe swipe = editorSideSwipes.remove(root);
-            if (swipe != null) swipe.finish();
+            if (swipe != null) {
+                if (action == MotionEvent.ACTION_UP && swipe.swiping) swipe.move(event);
+                swipe.finish();
+            }
         }
     }
 
@@ -767,7 +790,9 @@ public final class ReplyModule extends XposedModule {
         View compactChild = content == null ? null : (View) getHeadsUpChild.invoke(content);
         View actions = compactChild == null ? null : compactChild.findViewById(ACTIONS_CONTAINER_LAYOUT);
         View replyView = compactReplyButton(target, actions);
-        Rect replyButton = compactReplyBounds(row, replyView, actions, compact);
+        CompactActions saved = savedCompactActions(row, key, compact);
+        BannerReplyMotion.ButtonFrame replyButton = saved == null ? null : saved.button();
+        if (replyButton == null) replyButton = replyButtonFrame(row, replyView, actions, compact);
         Object manager = rowHeadsUpManager.get(row);
         if (manager == null) return null;
         BooleanSupplier current = () -> {
@@ -867,7 +892,7 @@ public final class ReplyModule extends XposedModule {
     }
 
     private BannerSwipeUp newBannerSwipe(View card, View surface, View editor, View history, View actions,
-            Rect replyButton, int height, int compact,
+            BannerReplyMotion.ButtonFrame replyButton, int height, int compact,
             boolean expanded, BannerHeight heightControl, BooleanSupplier current, PauseBannerTimer timer,
             CheckedAction collapse, DismissBanner dismiss,
             Consumer<ReplyBackdrop> restoreBlur) {
@@ -879,7 +904,7 @@ public final class ReplyModule extends XposedModule {
 
     private final class BannerSwipeUp implements View.OnAttachStateChangeListener {
         private final View card, surface, editor, history, actions;
-        private final Rect replyButton;
+        private final BannerReplyMotion.ButtonFrame replyButton;
         private final int expanded, compact;
         private final float collapseDistance, dismissDistance;
         private final BooleanSupplier current;
@@ -904,7 +929,7 @@ public final class ReplyModule extends XposedModule {
         private boolean started, finished, collapsed, writingHeight, frameQueued, dismissing;
 
         BannerSwipeUp(View card, View surface, View editor, View history, View actions,
-                Rect replyButton, int expanded, int compact, boolean startsExpanded,
+                BannerReplyMotion.ButtonFrame replyButton, int expanded, int compact, boolean startsExpanded,
                 BannerHeight heightControl, BooleanSupplier current, PauseBannerTimer timer, CheckedAction collapse,
                 DismissBanner dismiss, Consumer<ReplyBackdrop> restoreBlur) {
             this.card = card;
@@ -981,12 +1006,16 @@ public final class ReplyModule extends XposedModule {
             guarded(() -> resumeTimer = timer.pause());
             originalTranslation = surface.getTranslationY();
             if (collapseDistance > 0f) {
+                ReplyReveal.cancel(editor);
+                BannerReplyMotion motion = ValueAnimator.areAnimatorsEnabled()
+                        ? BannerReplyMotion.create(card, editor, replyButton, true) : null;
+                Rect buttonBounds = replyButton == null ? null : replyButton.bounds();
                 if (templates != null) guarded(() -> templateTransition = BannerTemplateTransition.create(card,
-                        templates.compact(), templates.expanded(), templates.replyButton(), replyButton,
-                        templates.notification(), compact, expanded, actions, templates.actions(), false));
+                        templates.compact(), templates.expanded(), templates.replyButton(), buttonBounds,
+                        templates.notification(), compact, expanded, actions, templates.actions(), motion != null));
                 boolean drawsActions = templateTransition != null && templates.actions() != null;
                 collapseContent = new BannerCollapseContent(card, editor, history, drawsActions ? null : actions,
-                        replyButton);
+                        replyButton, motion);
                 if (templateTransition != null && templateStart < 1f)
                     templateTransition.render(templateStart, renderedHeight);
                 guarded(heightControl::start);
@@ -1682,10 +1711,11 @@ public final class ReplyModule extends XposedModule {
         View compact = (View) getHeadsUpChild.invoke(layout);
         View actions = compact == null ? null : compact.findViewById(ACTIONS_CONTAINER_LAYOUT);
         View button = compactReplyButton(target, actions);
-        Rect bounds = compactReplyBounds(row, button, actions, from);
+        BannerReplyMotion.ButtonFrame buttonFrame = replyButtonFrame(row, button, actions, from);
+        Rect bounds = buttonFrame == null ? null : buttonFrame.bounds();
         View expandedActions = expandedChild.findViewById(ACTIONS_CONTAINER_LAYOUT);
-        BannerReplyMotion.PullOrigin replyOrigin = BannerReplyMotion.pullOrigin(row, button, editor,
-                expandedActions == actions ? null : expandedActions, bounds);
+        BannerReplyMotion.PullOrigin replyOrigin = BannerReplyMotion.pullOrigin(row, buttonFrame, editor,
+                expandedActions == actions ? null : expandedActions);
         BannerTemplateTransition.ActionStrip strip = replyOrigin == null ? null
                 : compactActionsForTransition(row, gesture.key, actions, from);
         BannerTemplateTransition templateTransition = BannerTemplateTransition.create(row, compact, expandedChild,
@@ -1803,8 +1833,9 @@ public final class ReplyModule extends XposedModule {
             if (templateTransition != null) templateTransition.render(progress, nextHeight);
             if (replyOrigin != null) {
                 float openingProgress = opening
-                        ? (float) (nextHeight - openingHeight) / Math.max(1, expanded - openingHeight) : 0f;
-                replyOrigin.follow(progress, nextHeight - initial, openingProgress);
+                        ? Math.max(0f, Math.min(1f, (float) (nextHeight - openingHeight)
+                                / Math.max(1, expanded - openingHeight))) : 0f;
+                replyOrigin.follow(progress, nextHeight, nextHeight - initial, openingProgress);
             }
             if (backdrop != null && (!sideways || opening)) backdrop.drag(progress);
         }
@@ -2081,11 +2112,11 @@ public final class ReplyModule extends XposedModule {
                     if (originalHeight > 0)
                         compactBannerSizes.put(row, new BannerSize(expectedKey, originalHeight));
                     if (!historyPreviewed) guarded(() -> rememberCompactActions(target));
-                    reply.replyButton = compactReplyBounds(target, (View) getHeadsUpChild.invoke(layout), originalHeight);
+                    reply.replyButton = replyButtonFrame(target, (View) getHeadsUpChild.invoke(layout), originalHeight);
                     int expandedHeight = getMaxContentHeight == null ? row.getHeight()
                             : (int) getMaxContentHeight.invoke(row);
                     BannerTemplateTransition templateTransition = historyPreviewed ? null
-                            : bannerTemplateTransition(target, layout, originalHeight, expandedHeight);
+                            : bannerTemplateTransition(target, layout, originalHeight, expandedHeight, reply.replyButton);
                     if (templateTransition != null) templateTransition.render(0f, originalHeight);
                     reply.pullOrigin = historyPreviewed ? preview.replyOrigin : null;
                     if (reply.pullOrigin == null)
@@ -2124,7 +2155,7 @@ public final class ReplyModule extends XposedModule {
         final int request = ++requestId;
         boolean expandedByGesture;
         boolean pulled;
-        Rect replyButton;
+        BannerReplyMotion.ButtonFrame replyButton;
         Runnable releaseOrigin;
         BannerReplyMotion.PullOrigin pullOrigin;
         ReplyBackdrop backdrop;
@@ -2146,7 +2177,7 @@ public final class ReplyModule extends XposedModule {
         }
 
         void revealEditor(View editor) {
-            Rect start = pullOrigin == null ? null : pullOrigin.currentBounds();
+            BannerReplyMotion.ButtonFrame start = pullOrigin == null ? null : pullOrigin.currentFrame();
             ReplyReveal.showEditor(editor, row, start == null ? replyButton : start,
                     start == null ? releaseOrigin : pullOrigin::finish, pulled);
             pullOrigin = null;
@@ -2281,7 +2312,7 @@ public final class ReplyModule extends XposedModule {
             return true;
         }
         int height = getActualHeight == null ? 0 : (int) getActualHeight.invoke(target.row());
-        Rect replyButton = compactReplyBounds(target, child, height);
+        BannerReplyMotion.ButtonFrame replyButton = replyButtonFrame(target, child, height);
         if (!activateEditor(control)) return false;
         if (reply == null) reply = new BannerReplyAttempt(target);
         reply.trackPull(pull);
@@ -2513,21 +2544,26 @@ public final class ReplyModule extends XposedModule {
         return null;
     }
 
-    private Rect compactReplyBounds(Candidate notification, View template, int compactHeight) {
+    private BannerReplyMotion.ButtonFrame replyButtonFrame(Candidate notification, View template, int compactHeight) {
         View actions = template == null ? null : template.findViewById(ACTIONS_CONTAINER_LAYOUT);
-        return compactReplyBounds(notification.row(), compactReplyButton(notification, actions), actions, compactHeight);
+        return replyButtonFrame(notification.row(), compactReplyButton(notification, actions), actions, compactHeight);
+    }
+
+    private static BannerReplyMotion.ButtonFrame replyButtonFrame(View row, View button, View actions, int compactHeight) {
+        return BannerReplyMotion.ButtonFrame.capture(button, compactReplyBounds(row, button, actions, compactHeight));
     }
 
     private BannerTemplateTransition bannerTemplateTransition(Candidate notification, Object layout,
-            int compactHeight, int expandedHeight)
+            int compactHeight, int expandedHeight, BannerReplyMotion.ButtonFrame buttonFrame)
             throws ReflectiveOperationException {
         if (compactHeight <= 0) return null;
         View compact = (View) getHeadsUpChild.invoke(layout);
         View actions = compact == null ? null : compact.findViewById(ACTIONS_CONTAINER_LAYOUT);
         View button = compactReplyButton(notification, actions);
         return BannerTemplateTransition.create(notification.row(), compact, (View) getChild.invoke(layout), button,
-                compactReplyBounds(notification.row(), button, actions, compactHeight),
-                notification.notification().getNotification(), compactHeight, expandedHeight, null, null, false);
+                buttonFrame == null ? null : buttonFrame.bounds(),
+                notification.notification().getNotification(), compactHeight, expandedHeight, null, null,
+                buttonFrame != null);
     }
 
     private void rememberCompactActions(Candidate target) throws ReflectiveOperationException {
@@ -2541,16 +2577,22 @@ public final class ReplyModule extends XposedModule {
         int height = (int) getActualHeight.invoke(row);
         Rect bounds = compactActionBounds(row, actions, height);
         BannerTemplateTransition.ActionStrip strip = BannerTemplateTransition.ActionStrip.capture(actions, bounds);
-        if (strip != null)
+        BannerReplyMotion.ButtonFrame button = replyButtonFrame(row, compactReplyButton(target, actions), actions, height);
+        if (strip != null || button != null)
             compactBannerActions.put(row, new CompactActions(target.notification().getKey(), row.getWidth(),
-                    height, strip));
+                    height, strip, button));
+    }
+
+    private CompactActions savedCompactActions(View row, String key, int height) {
+        CompactActions saved = compactBannerActions.get(row);
+        return saved != null && saved.key().equals(key) && saved.width() == row.getWidth()
+                && saved.height() == height ? saved : null;
     }
 
     private BannerTemplateTransition.ActionStrip compactActionsForTransition(
             View row, String key, View actions, int height) {
-        CompactActions saved = compactBannerActions.get(row);
-        if (saved != null && saved.key().equals(key) && saved.width() == row.getWidth()
-                && saved.height() == height) return saved.strip();
+        CompactActions saved = savedCompactActions(row, key, height);
+        if (saved != null && saved.strip() != null) return saved.strip();
         Rect bounds = compactActionBounds(row, actions, height);
         return bounds == null ? null : new BannerTemplateTransition.ActionStrip(null, bounds);
     }

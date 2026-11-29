@@ -1,11 +1,13 @@
 package io.shadereply
 
+import android.app.Notification
 import android.content.Context
 import android.graphics.Bitmap
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.result.ClassData
 import org.luckypray.dexkit.result.MethodData
 import java.lang.reflect.Constructor
+import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 
@@ -21,6 +23,25 @@ internal object WeChatMethods {
             usingEqStrings(NOTIFY_MARKER)
         }
     }.singleOrNull()?.resolve(loader)
+
+    data class NotificationPost(val method: Method, val talker: Field, val notification: Field)
+
+    fun notificationPost(dex: DexKitBridge, loader: ClassLoader): NotificationPost? {
+        val post = dex.findMethod {
+            matcher {
+                declaredClass = "com.tencent.mm.booter.notification.NotificationItem"
+                paramTypes(Context::class.java)
+                returnType("void")
+                usingEqStrings("error, notify but mNotification == null")
+            }
+        }.singleOrNull()?.resolve(loader) ?: return null
+        val fields = post.declaringClass.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
+        val talker = fields.singleOrNull { it.type == String::class.java } ?: return null
+        val notification = fields.singleOrNull { it.type == Notification::class.java } ?: return null
+        talker.isAccessible = true
+        notification.isAccessible = true
+        return NotificationPost(post, talker, notification)
+    }
 
     fun avatar(dex: DexKitBridge, loader: ClassLoader): Method? = dex.findMethod {
         matcher {

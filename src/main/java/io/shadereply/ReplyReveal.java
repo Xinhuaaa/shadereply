@@ -46,11 +46,12 @@ final class ReplyReveal implements ViewTreeObserver.OnPreDrawListener, View.OnAt
         show(view, editor, null, null, null, pulled);
     }
 
-    static void showEditor(View editor, View card, Rect replyButton, Runnable releaseOrigin, boolean pulled) {
-        show(editor, true, card, replyButton, releaseOrigin, pulled);
+    static void showEditor(View editor, View card, BannerReplyMotion.ButtonFrame button, Runnable releaseOrigin,
+                           boolean pulled) {
+        show(editor, true, card, button, releaseOrigin, pulled);
     }
 
-    private static void show(View view, boolean editor, View card, Rect replyButton, Runnable releaseOrigin,
+    private static void show(View view, boolean editor, View card, BannerReplyMotion.ButtonFrame button, Runnable releaseOrigin,
                              boolean pulled) {
         if (view == null || !view.isAttachedToWindow() || !ValueAnimator.areAnimatorsEnabled()) {
             if (releaseOrigin != null) releaseOrigin.run();
@@ -61,7 +62,7 @@ final class ReplyReveal implements ViewTreeObserver.OnPreDrawListener, View.OnAt
             if (releaseOrigin != null) releaseOrigin.run();
             return;
         }
-        ReplyReveal transition = new ReplyReveal(view, editor, card, replyButton, pulled);
+        ReplyReveal transition = new ReplyReveal(view, editor, card, button, pulled);
         transition.releaseOrigin = releaseOrigin;
         running.put(view, new WeakReference<>(transition));
         view.addOnAttachStateChangeListener(transition);
@@ -76,13 +77,13 @@ final class ReplyReveal implements ViewTreeObserver.OnPreDrawListener, View.OnAt
         if (transition != null) transition.finish();
     }
 
-    private ReplyReveal(View view, boolean editor, View card, Rect replyButton, boolean pulled) {
+    private ReplyReveal(View view, boolean editor, View card, BannerReplyMotion.ButtonFrame button, boolean pulled) {
         this.view = view;
         this.editor = editor;
         this.pulled = pulled;
         this.card = card;
-        this.replyButton = replyButton;
-        replyMotion = BannerReplyMotion.create(card, view, replyButton);
+        this.replyButton = button == null ? null : button.bounds();
+        replyMotion = BannerReplyMotion.create(card, view, button, false);
         morph = replyButton == null || replyMotion != null ? null : new BannerCollapseContent.Layer(view);
         observer = view.getViewTreeObserver();
     }
@@ -122,7 +123,7 @@ final class ReplyReveal implements ViewTreeObserver.OnPreDrawListener, View.OnAt
 
     private void apply(float progress) {
         if (replyMotion != null) {
-            replyMotion.render(progress, 1f);
+            replyMotion.render(progress, card.getHeight());
             return;
         }
         if (morph != null) {

@@ -3,6 +3,7 @@ package io.shadereply;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewTreeObserver;
@@ -17,6 +18,7 @@ final class ReplyBackdrop implements View.OnAttachStateChangeListener, ViewTreeO
     private static final int BLUR_FLAG = LayoutParams.FLAG_BLUR_BEHIND;
     private static final HashMap<View, ReplyBackdrop> ACTIVE_WINDOWS = new HashMap<>();
     private static final PathInterpolator EASE_OUT = new PathInterpolator(0.20f, 0.68f, 0.24f, 1f);
+    private static final long SWIPE_SETTLE_DELAY_MS = 120;
 
     private final View window;
     private final WindowManager manager;
@@ -27,6 +29,8 @@ final class ReplyBackdrop implements View.OnAttachStateChangeListener, ViewTreeO
     private BooleanSupplier editorOpen;
     private ValueAnimator animation;
     private ValueAnimator swipeRestore;
+    private BooleanSupplier swipeAtRest;
+    private long earliestSwipeRestore;
     private float animationTarget;
     private float progress;
     private float swipeVisibility = 1f;
@@ -89,13 +93,20 @@ final class ReplyBackdrop implements View.OnAttachStateChangeListener, ViewTreeO
         setProgress(progress);
     }
 
-    void restoreAfterSwipe() {
+    void restoreAfterSwipe(BooleanSupplier atRest) {
         if (closed || editorOpen == null || swipeVisibility == 1f) return;
+        stopSwipeRestore();
+        // Native dismissal starts after touch dispatch. Restore only after the editor's card returns.
+        earliestSwipeRestore = SystemClock.uptimeMillis() + SWIPE_SETTLE_DELAY_MS;
+        swipeAtRest = atRest;
+        window.postInvalidateDelayed(SWIPE_SETTLE_DELAY_MS);
+    }
+
+    private void animateSwipeRestore() {
         if (!ValueAnimator.areAnimatorsEnabled()) {
             setSwipeVisibility(1f);
             return;
         }
-        stopSwipeRestore();
         swipeRestore = ValueAnimator.ofFloat(swipeVisibility, 1f);
         swipeRestore.setDuration(160);
         swipeRestore.setInterpolator(EASE_OUT);
@@ -136,7 +147,14 @@ final class ReplyBackdrop implements View.OnAttachStateChangeListener, ViewTreeO
     @Override public boolean onPreDraw() {
         if (editorOpen != null) {
             if (!editorOpen.getAsBoolean()) collapse();
-            else setProgress(progress);
+            else {
+                if (swipeAtRest != null && SystemClock.uptimeMillis() >= earliestSwipeRestore
+                        && swipeAtRest.getAsBoolean()) {
+                    swipeAtRest = null;
+                    animateSwipeRestore();
+                }
+                setProgress(progress);
+            }
         }
         return true;
     }
@@ -196,6 +214,7 @@ final class ReplyBackdrop implements View.OnAttachStateChangeListener, ViewTreeO
     }
 
     private void stopSwipeRestore() {
+        swipeAtRest = null;
         if (swipeRestore == null) return;
         swipeRestore.removeAllListeners();
         swipeRestore.removeAllUpdateListeners();

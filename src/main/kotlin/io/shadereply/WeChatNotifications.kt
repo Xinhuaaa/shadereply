@@ -57,6 +57,7 @@ internal object WeChatNotifications {
     private val groupAccount = Regex("""^([a-zA-Z0-9_@.\-]{1,100}):\n""")
     private val main = Handler(Looper.getMainLooper())
     private val currentTalker = ThreadLocal<Incoming>()
+    private val currentPost = ThreadLocal<ConversationPost>()
     private val history = LinkedHashMap<String, History>()
     private val pendingMedia = LinkedHashMap<String, ArrayDeque<PendingMedia>>()
     private val avatars = LinkedHashMap<String, Icon>()
@@ -78,6 +79,7 @@ internal object WeChatNotifications {
     @Volatile private var voice: WeChatVoice? = null
 
     private data class Incoming(val talker: String, val content: String, val type: Int, val message: Any?)
+    private data class ConversationPost(val talker: String, val notification: Notification)
     private data class History(val revision: String, val messages: List<Notification.MessagingStyle.Message>)
     private data class PendingMedia(val instance: Any, val body: String, val type: Int, val captured: Long)
 
@@ -146,6 +148,14 @@ internal object WeChatNotifications {
                     hookNotificationEntry(module, deal)
                     notificationEntryReady = true
                     traceNotification(module, "wechat_hook_entry_installed", "")
+                    runCatching {
+                        val post = WeChatMethods.notificationPost(dex, loader)
+                        if (post != null) hookConversationPost(module, post)
+                        traceNotification(module, "wechat_notification_item_hook", "installed=${post != null}")
+                    }.onFailure {
+                        traceNotification(module, "wechat_notification_item_hook",
+                            "installed=false error=${NotificationDiagnostics.errorType(it)}")
+                    }
                     media = runCatching {
                         WeChatMedia(dex, loader) { message, error -> module.log(Log.WARN, TAG, message, error) }
                             .also { hookMedia(module, it) }
@@ -228,15 +238,36 @@ internal object WeChatNotifications {
         }
     }
 
+    private fun hookConversationPost(module: XposedModule, post: WeChatMethods.NotificationPost) {
+        module.hook(post.method).intercept { chain ->
+            val parent = currentPost.get()
+            val captured = if (settings.enabled) runCatching {
+                val item = chain.thisObject
+                val talker = post.talker.get(item) as? String
+                val notification = post.notification.get(item) as? Notification
+                if (!talker.isNullOrBlank() && notification != null) ConversationPost(talker, notification) else null
+            }.getOrNull() else null
+            if (captured == null) currentPost.remove() else currentPost.set(captured)
+            try {
+                chain.proceed()
+            } finally {
+                if (parent == null) currentPost.remove() else currentPost.set(parent)
+            }
+        }
+    }
+
     private fun hookNotificationPosts(module: XposedModule) {
         val notify = NotificationManager::class.java.getDeclaredMethod(
             "notify", String::class.java, Int::class.javaPrimitiveType, Notification::class.java)
         module.hook(notify).intercept { chain ->
-            val incoming = currentTalker.get()
             val config = settings
             val context = app
             val notification = chain.getArg(2) as Notification
             if (notification.extras.containsKey(REVISION)) return@intercept chain.proceed()
+            val post = currentPost.get()?.takeIf { it.notification === notification }
+            // Light push can publish a NotificationItem without calling dealNotify.
+            val entry = currentTalker.get()?.takeIf { post == null || it.talker == post.talker }
+            val incoming = entry ?: post?.let { Incoming(it.talker, "", 0, null) }
             val skip = when {
                 notification.flags and Notification.FLAG_GROUP_SUMMARY != 0 -> "group_summary"
                 notification.channelId != CHANNEL -> "other_channel"
@@ -269,7 +300,9 @@ internal object WeChatNotifications {
                 val replyAvailable = result.actions.orEmpty().any { action ->
                     action.remoteInputs.orEmpty().any { it.allowFreeFormInput }
                 }
-                traceNotification(module, "wechat_notify_enhanced", "type=${incoming.type} reply_action=$replyAvailable",
+                val source = if (entry == null) "notification_item" else "deal_notify"
+                traceNotification(module, "wechat_notify_enhanced",
+                    "type=${incoming.type} reply_action=$replyAvailable source=$source",
                     NotificationDiagnostics.revision(result))
             }
             if (incoming.type == 3 || incoming.type == 34 || incoming.type == 47 || incoming.type == 1048625) {

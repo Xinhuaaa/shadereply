@@ -573,7 +573,7 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         }
     }
 
-    private static Bitmap captureBitmap(View view, Rect bounds) {
+    static Bitmap captureBitmap(View view, Rect bounds) {
         if (view == null || bounds == null || bounds.isEmpty() || view.getVisibility() == View.GONE
                 || (long) bounds.width() * bounds.height() > MAX_SNAPSHOT_PIXELS) return null;
         try {
