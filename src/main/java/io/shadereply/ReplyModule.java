@@ -46,8 +46,6 @@ public final class ReplyModule extends XposedModule {
     private static final String TAG = "WeChatShadeReply";
     private static final String SYSTEM_UI = "com.android.systemui";
     private static final String OPLUS_HEADS_UP = "com.oplus.systemui.notification.headsup.windowframe.";
-    private static final String OPLUS_NOTIFICATION_CONTENT =
-            "com.oplus.systemui.statusbar.notification.row.NotificationContentViewExtImp";
     private static final String OPLUS_HEADS_UP_TOUCH = OPLUS_HEADS_UP + "OplusHeadsUpTouchHelper";
     private static final int REMOTE_INPUT_TAG = NotificationResources.id("remote_input_tag");
     private static final int ACTION_INDEX_TAG = NotificationResources.id("notification_action_index_tag");
@@ -291,30 +289,14 @@ public final class ReplyModule extends XposedModule {
         if (installed || !param.isFirstPackage() || !SYSTEM_UI.equals(param.getPackageName())) return;
         ClassLoader loader = param.getClassLoader();
         int sdk = Build.VERSION.SDK_INT;
-        if (sdk != 37 && (sdk != Build.VERSION_CODES.BAKLAVA || !hasColorOsSystemUi(loader))) {
-            log(Log.INFO, TAG, "SystemUI hooks skipped for SDK " + sdk, null);
-            return;
-        }
         installed = true;
         NotificationDiagnostics.observe(this);
         try {
             install(loader);
-            log(Log.INFO, TAG, "ColorOS " + (sdk == 37 ? "17" : "16") + " hooks installed", null);
+            log(Log.INFO, TAG, "SystemUI hooks installed on SDK " + sdk, null);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             log(Log.WARN, TAG, "SystemUI methods unavailable on SDK " + sdk, error);
         }
-    }
-
-    private static boolean hasColorOsSystemUi(ClassLoader loader) {
-        for (String name : new String[] {OPLUS_NOTIFICATION_CONTENT, OPLUS_HEADS_UP_TOUCH}) {
-            try {
-                Class.forName(name, false, loader);
-                return true;
-            } catch (ClassNotFoundException | LinkageError ignored) {
-                // ColorOS builds can include different notification extensions.
-            }
-        }
-        return false;
     }
 
     private void install(ClassLoader loader) throws ReflectiveOperationException {
@@ -435,7 +417,6 @@ public final class ReplyModule extends XposedModule {
                 setSwipingToExpand = method(rowType, "setUserSwipingToExpandRow", boolean.class);
                 swipingToExpand = field(rowType, "mIsUserSwipingToExpandRow");
             } catch (NoSuchMethodException | NoSuchFieldException unavailable) {
-                if (Build.VERSION.SDK_INT != Build.VERSION_CODES.BAKLAVA) throw unavailable;
                 setSwipingToExpand = method(rowType, "setUserLocked", boolean.class);
                 swipingToExpand = field(rowType, "mUserLocked");
             }

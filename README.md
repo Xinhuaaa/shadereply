@@ -25,7 +25,7 @@
 
 ## 安装与作用域
 
-APK 最低安装版本为 **Android 16（API 36）**。启用模块需要支持 **Modern Xposed API 102** 的 LSPosed。模块包名为 `io.shadereply`。
+启用模块需要支持 **Modern Xposed API 102** 的 LSPosed。模块包名为 `io.shadereply`。
 
 1. 从 [GitHub Releases](https://github.com/Xinhuaaa/shadereply/releases) 下载 APK 并安装。
 2. 在 LSPosed 的模块列表里启用「通知快捷回复」，按需勾选下表中的作用域。
