@@ -371,6 +371,7 @@ public final class ReplyModule extends XposedModule {
         });
         hook(dispatchTouch).intercept(chain -> handleShadeTouch(chain, childAtTouch));
         hook(activate).intercept(this::switchShadeReply);
+        installWeChatReplyActionProtection(loader, entry);
         installOpenReplyPulls(loader, childAtTouch);
         try {
             NotificationMedia.install(this, loader);
@@ -704,6 +705,34 @@ public final class ReplyModule extends XposedModule {
         return started != null && !started.watchingEditor;
     }
 
+    private void installWeChatReplyActionProtection(ClassLoader loader, Class<?> entryType) {
+        try {
+            Class<?> floatingReply = loader.loadClass(
+                    "com.oplus.systemui.notification.smallreply.SmallWindowReplyController");
+            Method posted = method(floatingReply, "onNotificationPosted", entryType, boolean.class);
+            hook(posted).intercept(chain -> {
+                if (getSbn.invoke(chain.getArg(0)) instanceof StatusBarNotification sbn
+                        && WeChatNotifications.PACKAGE.equals(sbn.getPackageName())) {
+                    Notification notification = sbn.getNotification();
+                    if (notification.extras.containsKey(NotificationDiagnostics.REVISION)
+                            && notification.actions != null) {
+                        for (Notification.Action action : notification.actions) {
+                            if (textReplyInput(action) != null) {
+                                // ColorOS can replace the entire action array with its floating-window shortcut.
+                                NotificationDiagnostics.record(this, NotificationDiagnostics.revision(notification),
+                                        "wechat_reply_actions_preserved", "surface=systemui");
+                                return null;
+                            }
+                        }
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (ClassNotFoundException | NoSuchMethodException unavailable) {
+            // This firmware does not expose the small-window notification callback.
+        }
+    }
+
     private void installOpenReplyPulls(ClassLoader loader, Method childAtTouch) {
         guarded(() -> {
             Class<?> shade = loader.loadClass(SYSTEM_UI + ".shade.NotificationShadeWindowView");
@@ -721,9 +750,10 @@ public final class ReplyModule extends XposedModule {
         });
         guarded(() -> {
             Class<?> banner = loader.loadClass(OPLUS_HEADS_UP + "HeadsUpLayout");
-            Method dispatch = method(banner, "dispatchTouchEvent", MotionEvent.class);
+            Method dispatch = banner.getMethod("dispatchTouchEvent", MotionEvent.class);
             Method getRow = method(banner, "getRow");
-            hook(dispatch).intercept(chain -> handleOpenReplyPull(chain, (View) chain.getThisObject(),
+            hook(dispatch).intercept(chain -> banner.isInstance(chain.getThisObject())
+                    && handleOpenReplyPull(chain, (View) chain.getThisObject(),
                     (MotionEvent) chain.getArg(0), (window, down) -> {
                         Object row = getRow.invoke(window);
                         return rowType.isInstance(row) ? protectOpenReply((View) row, down, true) : null;
@@ -1245,13 +1275,15 @@ public final class ReplyModule extends XposedModule {
             clickContext = field(clickType, "f$1");
             clickInput = field(clickType, "f$2");
             Method build = method(helper, "buildNotification", Context.class, entryType);
-            Method dispatch = method(container, "dispatchTouchEvent", MotionEvent.class);
+            // Some ColorOS builds use the inherited ViewGroup implementation.
+            Method dispatch = container.getMethod("dispatchTouchEvent", MotionEvent.class);
             hook(build).intercept(chain -> {
                 Object result = chain.proceed();
                 guarded(() -> bind(chain.getThisObject(), chain.getArg(1), result));
                 return result;
             });
-            hook(dispatch).intercept(this::dispatch);
+            hook(dispatch).intercept(chain -> container.isInstance(chain.getThisObject())
+                    ? dispatch(chain) : chain.proceed());
         }
 
         private StatusBarNotification notification(Object entry) throws ReflectiveOperationException {
@@ -1629,39 +1661,64 @@ public final class ReplyModule extends XposedModule {
     private static final class HeadsUpTimeout {
         private final Class<?> managerType, paneManagerType;
         private final Field origin, paused;
-        private final Method getEntry, updateEntry, setPaused;
+        private final Method getEntry, updateEntry, setPaused, cancelAutoRemoval;
 
         HeadsUpTimeout(ClassLoader loader) throws ReflectiveOperationException {
             String name = SYSTEM_UI + ".statusbar.notification.headsup.HeadsUpManagerImpl";
             managerType = loader.loadClass(name);
             getEntry = method(managerType, "getHeadsUpEntry", String.class);
             Class<?> entryType = loader.loadClass(name + "$HeadsUpEntry");
-            updateEntry = method(entryType, "updateEntry", String.class, boolean.class);
-            setPaused = method(entryType, "setPaused", boolean.class);
-            paused = field(entryType, "mPaused");
+            Method update, pause, cancel;
+            Field pausedField;
+            try {
+                update = method(entryType, "updateEntry", String.class, boolean.class);
+                pause = method(entryType, "setPaused", boolean.class);
+                pausedField = field(entryType, "mPaused");
+                cancel = null;
+            } catch (NoSuchMethodException | NoSuchFieldException unavailable) {
+                update = method(entryType, "updateEntry", String.class, boolean.class, boolean.class);
+                cancel = method(entryType, "cancelAutoRemovalCallbacks", String.class);
+                pause = null;
+                pausedField = null;
+            }
+            updateEntry = update;
+            setPaused = pause;
+            paused = pausedField;
+            cancelAutoRemoval = cancel;
             paneManagerType = loader.loadClass("com.oplus.systemui.notification.headsup.paneview.OplusPaneViewHeadsUpManager");
             origin = field(paneManagerType, "origin");
         }
 
         void reset(Object manager, String key) throws ReflectiveOperationException {
             Object entry = find(manager, key);
-            if (entry != null) updateEntry.invoke(entry, "ShadeReply touch", true);
+            if (entry != null) refresh(entry, "ShadeReply touch");
         }
 
         CheckedAction pause(Object manager, String key) throws ReflectiveOperationException {
             Object entry = find(manager, key);
             if (entry == null) return () -> {};
+            if (cancelAutoRemoval != null) {
+                cancelAutoRemoval.invoke(entry, "ShadeReply swipe");
+                return () -> {
+                    if (find(manager, key) == entry) refresh(entry, "ShadeReply swipe settled");
+                };
+            }
             boolean pausedHere = !paused.getBoolean(entry);
             if (pausedHere) setPaused.invoke(entry, true);
             return () -> {
                 if (find(manager, key) != entry) return;
                 // Refresh the native post time while removal is paused, then schedule the new deadline.
                 try {
-                    updateEntry.invoke(entry, "ShadeReply swipe settled", true);
+                    refresh(entry, "ShadeReply swipe settled");
                 } finally {
                     if (pausedHere) setPaused.invoke(entry, false);
                 }
             };
+        }
+
+        private void refresh(Object entry, String reason) throws ReflectiveOperationException {
+            if (cancelAutoRemoval != null) updateEntry.invoke(entry, reason, true, true);
+            else updateEntry.invoke(entry, reason, true);
         }
 
         private Object find(Object manager, String key) throws ReflectiveOperationException {
@@ -2660,19 +2717,24 @@ public final class ReplyModule extends XposedModule {
         List<ReplyAction> replies = new ArrayList<>();
         for (int index = 0; index < actions.length; index++) {
             Notification.Action action = actions[index];
-            if (action == null || action.actionIntent == null || action.actionIntent.isImmutable()
-                    || action.getRemoteInputs() == null) continue;
-            for (RemoteInput input : action.getRemoteInputs()) {
-                if (!isTextReply(input)) continue;
-                replies.add(new ReplyAction(index, action, input));
-                break;
-            }
+            RemoteInput input = textReplyInput(action);
+            if (input != null) replies.add(new ReplyAction(index, action, input));
         }
         if (replies.isEmpty()) return null;
         replies.sort((left, right) -> Boolean.compare(
                 right.action().getSemanticAction() == Notification.Action.SEMANTIC_ACTION_REPLY,
                 left.action().getSemanticAction() == Notification.Action.SEMANTIC_ACTION_REPLY));
         return new Candidate(row, sbn, replies);
+    }
+
+    private static RemoteInput textReplyInput(Notification.Action action) {
+        if (action == null || action.actionIntent == null || action.actionIntent.isImmutable()) return null;
+        RemoteInput[] inputs = action.getRemoteInputs();
+        if (inputs == null) return null;
+        for (RemoteInput input : inputs) {
+            if (isTextReply(input)) return input;
+        }
+        return null;
     }
 
     private static boolean isTextReply(RemoteInput input) {
