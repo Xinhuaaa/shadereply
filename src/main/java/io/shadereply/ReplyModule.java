@@ -61,6 +61,7 @@ public final class ReplyModule extends XposedModule {
     private static final float COLLAPSE_COMMIT_FRACTION = 0.60f;
 
     private final Handler main = new Handler(Looper.getMainLooper());
+    private BackdropTap backdropTap;
     private final WeakHashMap<Object, NotificationGesture> bannerGestures = new WeakHashMap<>();
     private final WeakHashMap<View, BannerHeightPreview> bannerPreviews = new WeakHashMap<>();
     private final WeakHashMap<View, OpenReplyPull> openReplyPulls = new WeakHashMap<>();
@@ -737,7 +738,8 @@ public final class ReplyModule extends XposedModule {
         guarded(() -> {
             Class<?> shade = loader.loadClass(SYSTEM_UI + ".shade.NotificationShadeWindowView");
             Method dispatch = method(shade, "dispatchTouchEvent", MotionEvent.class);
-            hook(dispatch).intercept(chain -> handleOpenReplyPull(chain, (View) chain.getThisObject(),
+            hook(dispatch).intercept(chain -> handleBackdropTap(chain, childAtTouch)
+                    || handleOpenReplyPull(chain, (View) chain.getThisObject(),
                     (MotionEvent) chain.getArg(0), (window, down) -> {
                         ViewGroup list = stack();
                         if (list == null || !list.isShown() || !isDescendantOf(list, window)) return null;
@@ -753,12 +755,54 @@ public final class ReplyModule extends XposedModule {
             Method dispatch = banner.getMethod("dispatchTouchEvent", MotionEvent.class);
             Method getRow = method(banner, "getRow");
             hook(dispatch).intercept(chain -> banner.isInstance(chain.getThisObject())
-                    && handleOpenReplyPull(chain, (View) chain.getThisObject(),
+                    && (handleBackdropTap(chain, null) || handleOpenReplyPull(chain, (View) chain.getThisObject(),
                     (MotionEvent) chain.getArg(0), (window, down) -> {
                         Object row = getRow.invoke(window);
                         return rowType.isInstance(row) ? protectOpenReply((View) row, down, true) : null;
-                    }) ? true : chain.proceed());
+                    })) ? true : chain.proceed());
         });
+    }
+
+    private record BackdropTap(ReplyBackdrop backdrop, long downTime, float x, float y) {}
+
+    private boolean handleBackdropTap(Chain chain, Method childAtTouch) throws Throwable {
+        View window = (View) chain.getThisObject();
+        MotionEvent event = (MotionEvent) chain.getArg(0);
+        int action = event.getActionMasked();
+        ReplyBackdrop backdrop = ReplyBackdrop.activeForView(window);
+        boolean floating = childAtTouch == null;
+        if (backdrop == null || backdrop.isFloating() != floating || backdrop.replyCard() == null) return false;
+        if (action == MotionEvent.ACTION_DOWN) {
+            backdropTap = null;
+            if (!unlocked(window) || touches(backdrop.replyCard(), event)) return false;
+            if (floating) backdropTap = new BackdropTap(backdrop, event.getDownTime(), event.getRawX(), event.getRawY());
+            else guarded(() -> {
+                ViewGroup list = stack();
+                if (list == null || !shadeReady(list) || !touches(list, event)) return;
+                Object touchedRow = childAtTouch.invoke(list, event.getRawX(), event.getRawY());
+                if (touchedRow instanceof View row && touches(row, event)) return;
+                backdropTap = new BackdropTap(backdrop, event.getDownTime(), event.getRawX(), event.getRawY());
+            });
+            return false;
+        }
+        BackdropTap tap = backdropTap;
+        if (tap == null) return false;
+        int slop = ViewConfiguration.get(window.getContext()).getScaledTouchSlop();
+        if (tap.backdrop() != backdrop || event.getPointerCount() != 1
+                || event.getDownTime() != tap.downTime() || event.getEventTime() - tap.downTime() >= ViewConfiguration.getLongPressTimeout()
+                || Math.hypot(event.getRawX() - tap.x(), event.getRawY() - tap.y()) > slop) {
+            backdropTap = null;
+            return false;
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            backdropTap = null;
+            if (touches(backdrop.replyCard(), event)) return false;
+            cancelNativeTouch(chain, event);
+            backdrop.dismissReply();
+            return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN) backdropTap = null;
+        return false;
     }
 
     private OpenReplyDrag protectOpenReply(View row, MotionEvent down, boolean animate)
@@ -874,7 +918,7 @@ public final class ReplyModule extends XposedModule {
                 removeHeadsUp.invoke(manager, key, true, "ShadeReply swipe up");
             }
         },
-                backdrop -> { if (editor != null) watchEditorBackdrop(backdrop, editor); });
+                backdrop -> { if (editor != null) watchEditorBackdrop(backdrop, editor, row, true); });
         if (swipe != null) {
             if (interruptsOpening) {
                 swipe.templateStart = opening.progressAt(height);
@@ -1079,6 +1123,17 @@ public final class ReplyModule extends XposedModule {
             boolean close = !cancelled && collapseDistance > 0f
                     && targetDistance >= collapseDistance * COLLAPSE_COMMIT_FRACTION;
             float target = dismissCard ? exitDistance : close ? collapseDistance : 0f;
+            settleTo(target, close, dismissCard);
+        }
+
+        boolean collapseOnTap() {
+            if (collapseDistance <= 0f || !current.getAsBoolean()) return false;
+            start();
+            settleTo(collapseDistance, true, false);
+            return true;
+        }
+
+        private void settleTo(float target, boolean close, boolean dismissCard) {
             if (distance == target || !ValueAnimator.areAnimatorsEnabled()) {
                 complete(target, close, dismissCard);
                 return;
@@ -1343,6 +1398,7 @@ public final class ReplyModule extends XposedModule {
         private Object dispatch(Chain chain) throws Throwable {
             ViewGroup container = (ViewGroup) chain.getThisObject();
             MotionEvent event = (MotionEvent) chain.getArg(0);
+            if (handleBackdropTap(chain, null)) return true;
             if (handleOpenReplyPull(chain, container, event, (window, down) -> {
                 if (!(bannerView.get(window) instanceof View banner) || !touches(banner, down)
                         || !(replyLayout.get(banner) instanceof View holder)) return null;
@@ -1458,7 +1514,15 @@ public final class ReplyModule extends XposedModule {
                         compactSwipeKeys.remove(banner);
                         hideBanner.invoke(bannerHelper.get(container), (Object) new Runnable[]{ finished });
                     },
-                    backdrop -> backdrop.keepForEditor(holder, holder::isShown));
+                    backdrop -> watchBackdrop(backdrop, container, banner, holder, key));
+        }
+
+        private void watchBackdrop(ReplyBackdrop backdrop, ViewGroup container, View banner, View holder, String key) {
+            if (backdrop == null) return;
+            backdrop.keepForEditor(holder, holder::isShown, banner, () -> guarded(() -> {
+                BannerSwipeUp swipe = fullScreenSwipeUp(container, banner, holder);
+                if (swipe == null || !swipe.collapseOnTap()) closeReply(container, banner, key);
+            }), true);
         }
 
         private void start(ViewGroup container, MotionEvent event) throws ReflectiveOperationException {
@@ -1526,7 +1590,7 @@ public final class ReplyModule extends XposedModule {
             if (!(replyEditor.get(current.row) instanceof View editor)
                     || holder.getVisibility() != View.VISIBLE) return false;
             ReplyBackdrop backdrop = current.backdrop != null ? current.backdrop : ReplyBackdrop.forView(holder);
-            if (backdrop != null) backdrop.keepForEditor(holder, holder::isShown);
+            watchBackdrop(backdrop, container, current.row, holder, current.key);
             if (bannerText.get(current.row) instanceof View history) ReplyReveal.show(history, false, pulled);
             ReplyReveal.show(holder, true, pulled);
             int request = ++requestId;
@@ -2233,7 +2297,7 @@ public final class ReplyModule extends XposedModule {
 
         void watchEditor(View editor) {
             if (backdrop == null) backdrop = ReplyBackdrop.forView(editor);
-            watchEditorBackdrop(backdrop, editor);
+            watchEditorBackdrop(backdrop, editor, row, true);
         }
 
         void restoreHeight() throws ReflectiveOperationException {
@@ -2441,13 +2505,13 @@ public final class ReplyModule extends XposedModule {
         setUserExpanded.invoke(target.row(), true);
         if (!showingHistory) revealHistory(expanded, editor);
         if (!activateEditor(control)) return false;
-        watchEditorBackdrop(ReplyBackdrop.forView(editor), editor);
+        watchEditorBackdrop(ReplyBackdrop.forView(editor), editor, target.row(), false);
         ReplyReveal.show(editor, true, pulled);
         vibrateOnEditorFrame(target.row(), editor, requestId);
         return true;
     }
 
-    private void watchEditorBackdrop(ReplyBackdrop backdrop, View editor) {
+    private void watchEditorBackdrop(ReplyBackdrop backdrop, View editor, View row, boolean floating) {
         if (backdrop == null) return;
         backdrop.keepForEditor(editor, () -> {
             try {
@@ -2456,7 +2520,20 @@ public final class ReplyModule extends XposedModule {
                 warn(error);
                 return false;
             }
-        });
+        }, row, () -> guarded(() -> {
+            if (floating) {
+                BannerSwipeUp swipe = rowSwipeUp(row, false);
+                if (swipe != null && swipe.collapseOnTap()) return;
+            }
+            ++requestId;
+            closeEditor(editor, true);
+            if (floating && expandedWhenPinned != null && isPinned != null
+                    && (boolean) isPinned.invoke(row) && expandedWhenPinned.getBoolean(row)) {
+                setBannerExpanded(row, false);
+            } else if (!floating) {
+                setUserExpanded.invoke(row, false);
+            }
+        }), floating);
     }
 
     private void installHistoryExpandClick(ClassLoader loader) {

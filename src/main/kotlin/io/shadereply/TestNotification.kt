@@ -9,16 +9,58 @@ import android.app.RemoteInput
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.drawable.Icon
 import android.os.Bundle
 
 internal object TestNotification {
     private const val CHANNEL = "test_notification"
+    private const val SHORTCUT_ID = "shadereply.test_group"
     private const val ID = 1
     const val REPLY = "io.shadereply.TEST_NOTIFICATION_REPLY"
     const val TEXT = "text"
-    private val sender = Person.Builder().setName("ShadeReply 测试").setKey("sample").build()
     private val self = Person.Builder().setName("我").build()
+
+    private fun groupAvatarBitmap(): Bitmap {
+        val size = 192
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.parseColor("#DDDFE2"))
+        val colors = intArrayOf(
+            Color.parseColor("#4A90E2"), Color.parseColor("#50C878"), Color.parseColor("#F5A623"),
+            Color.parseColor("#E57373"), Color.parseColor("#9575CD"), Color.parseColor("#4DD0E1"),
+            Color.parseColor("#81C784"), Color.parseColor("#FFB74D"), Color.parseColor("#F06292"),
+        )
+        val padding = 10f
+        val gap = 6f
+        val cell = (size - padding * 2f - gap * 2f) / 3f
+        val tilePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(215, 255, 255, 255) }
+        val rect = RectF()
+        for (row in 0 until 3) {
+            for (col in 0 until 3) {
+                val left = padding + col * (cell + gap)
+                val top = padding + row * (cell + gap)
+                rect.set(left, top, left + cell, top + cell)
+                tilePaint.color = colors[row * 3 + col]
+                canvas.drawRoundRect(rect, 6f, 6f, tilePaint)
+                // Draw a simple person silhouette inside each tile like a WeChat group grid avatar.
+                val cx = left + cell * 0.5f
+                canvas.drawCircle(cx, top + cell * 0.38f, cell * 0.16f, iconPaint)
+                canvas.drawArc(
+                    RectF(left + cell * 0.2f, top + cell * 0.58f, left + cell * 0.8f, top + cell * 1.06f),
+                    180f, 180f, true, iconPaint,
+                )
+            }
+        }
+        return bitmap
+    }
 
     fun post(context: Context, reply: CharSequence? = null): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -27,10 +69,26 @@ internal object TestNotification {
         val builder = if (reply == null) {
             val receiver = Intent(context, TestNotificationReceiver::class.java).setAction(REPLY)
             val inputIntent = PendingIntent.getBroadcast(context, ID, receiver, PendingIntent.FLAG_MUTABLE)
-            val open = PendingIntent.getActivity(context, ID, Intent(context, GestureSettingsActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE)
+            val openIntent = Intent(context, GestureSettingsActivity::class.java).setAction(Intent.ACTION_VIEW)
+            val open = PendingIntent.getActivity(context, ID, openIntent, PendingIntent.FLAG_IMMUTABLE)
+            val avatar = Icon.createWithBitmap(groupAvatarBitmap())
+            val adaptiveAvatar = WeChatNotifications.adaptiveShortcutIcon(context, avatar)
+            val sender = Person.Builder().setName("ShadeReply 测试").setKey("sample").setIcon(avatar).build()
+            runCatching {
+                val shortcutManager = context.getSystemService(ShortcutManager::class.java)
+                val shortcut = ShortcutInfo.Builder(context, SHORTCUT_ID)
+                    .setShortLabel("ShadeReply 测试群")
+                    .setIcon(adaptiveAvatar)
+                    .setIntent(openIntent)
+                    .setPerson(Person.Builder().setName("ShadeReply 测试群").setKey(SHORTCUT_ID).setIcon(adaptiveAvatar).build())
+                    .setLongLived(true)
+                    .build()
+                shortcutManager.pushDynamicShortcut(shortcut)
+            }
             Notification.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.module_icon_foreground)
+                .setLargeIcon(avatar)
+                .setShortcutId(SHORTCUT_ID)
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .setCategory(Notification.CATEGORY_MESSAGE)
@@ -41,6 +99,8 @@ internal object TestNotification {
                     .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
                     .setAuthenticationRequired(true).setAllowGeneratedReplies(false).build())
                 .setStyle(Notification.MessagingStyle(self)
+                    .setGroupConversation(true)
+                    .setConversationTitle("ShadeReply 测试群")
                     .addMessage("这是一条本机测试消息，可以长按或下拉试试。", System.currentTimeMillis(), sender))
         } else {
             val old = manager.activeNotifications.firstOrNull { it.id == ID && it.tag == null }?.notification

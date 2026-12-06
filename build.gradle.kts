@@ -43,8 +43,8 @@ android {
         applicationId = "io.shadereply"
         minSdk = 34
         targetSdk = 37
-        versionCode = 83
-        versionName = "0.1.82"
+        versionCode = 84
+        versionName = "0.1.83"
     }
     providers.gradleProperty("shadereplyDebugKeystore").orNull?.let { path ->
         signingConfigs.getByName("debug").storeFile = file(path)

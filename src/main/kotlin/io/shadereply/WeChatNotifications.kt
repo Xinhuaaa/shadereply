@@ -15,7 +15,11 @@ import android.content.SharedPreferences
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Shader
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Icon
@@ -589,7 +593,7 @@ internal object WeChatNotifications {
             val existing = manager.getShortcuts(ShortcutManager.FLAG_MATCH_DYNAMIC or ShortcutManager.FLAG_MATCH_CACHED)
                 .firstOrNull { it.id == id }
             // Refresh existing shortcuts in place so Android keeps the user's per-chat setting.
-            val iconVersion = if (avatar == null) 1 else 2
+            val iconVersion = if (avatar == null) 1 else 3
             if (existing?.isEnabled != true || existing.shortLabel?.toString() != label ||
                 (existing.extras?.getInt(SHORTCUT_ICON_VERSION) ?: 0) < iconVersion
             ) {
@@ -615,7 +619,7 @@ internal object WeChatNotifications {
         }.onFailure { module.log(Log.WARN, TAG, "Conversation shortcut unavailable", it) }
     }
 
-    private fun adaptiveShortcutIcon(context: Context, avatar: Icon?): Icon {
+    internal fun adaptiveShortcutIcon(context: Context, avatar: Icon?): Icon {
         val appIcon = Icon.createWithResource(context, context.applicationInfo.icon)
         val icon = avatar ?: appIcon
         val loaded = icon.loadDrawable(context) ?: return appIcon
@@ -625,14 +629,25 @@ internal object WeChatNotifications {
         if (drawable is AdaptiveIconDrawable) return icon
         val width = drawable.intrinsicWidth.coerceAtLeast(1)
         val height = drawable.intrinsicHeight.coerceAtLeast(1)
-        val size = 192
-        val scale = size.toFloat() / minOf(width, height)
-        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.translate((size - width * scale) / 2f, (size - height * scale) / 2f)
-        canvas.scale(scale, scale)
+        val size = 216
+        // AdaptiveIconDrawable crops the outer extra-inset margin and displays only the center
+        // viewport (72/108 = 2/3). Fit the avatar into that visible viewport and clamp its edges
+        // into the outer bleed area so notifications and bubbles don't over-crop the sender avatar.
+        val viewport = Math.round(size / (1f + 2f * AdaptiveIconDrawable.getExtraInsetFraction())).coerceAtLeast(1)
+        val inset = (size - viewport) / 2f
+        val scale = viewport.toFloat() / minOf(width, height)
+        val inner = Bitmap.createBitmap(viewport, viewport, Bitmap.Config.ARGB_8888)
+        val innerCanvas = Canvas(inner)
+        innerCanvas.translate((viewport - width * scale) / 2f, (viewport - height * scale) / 2f)
+        innerCanvas.scale(scale, scale)
         drawable.setBounds(0, 0, width, height)
-        drawable.draw(canvas)
+        drawable.draw(innerCanvas)
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val shader = BitmapShader(inner, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        shader.setLocalMatrix(Matrix().apply { setTranslate(inset, inset) })
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { this.shader = shader }
+        Canvas(bitmap).drawRect(0f, 0f, size.toFloat(), size.toFloat(), paint)
+        inner.recycle()
         return Icon.createWithAdaptiveBitmap(bitmap)
     }
 
