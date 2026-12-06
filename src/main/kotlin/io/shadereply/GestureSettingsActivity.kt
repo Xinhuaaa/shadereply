@@ -194,7 +194,7 @@ class GestureSettingsActivity : ComponentActivity() {
             RowDivider()
             SwitchPreference(
                 title = "隐藏桌面图标", checked = hiddenIcon,
-                summary = "可从 LSPosed 的模块列表启动本应用",
+                summary = "可从 LSPosed 启动；开启后会撤销本应用通知权限（不影响微信与系统通知回复），若仍显示应用信息图标请关闭「安装未知应用」权限",
                 onCheckedChange = ::setLauncherHidden,
             )
             RowDivider()
@@ -444,6 +444,8 @@ class GestureSettingsActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        hiddenIcon = packageManager.getComponentEnabledSetting(launcher) ==
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED
         module.watchConnection(::refreshStatus)
         refreshStatus()
     }
@@ -597,13 +599,39 @@ class GestureSettingsActivity : ComponentActivity() {
     }
 
     private fun setLauncherHidden(hidden: Boolean) {
+        if (!hidden) {
+            packageManager.setComponentEnabledSetting(
+                launcher,
+                PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                PackageManager.DONT_KILL_APP,
+            )
+            hiddenIcon = false
+            return
+        }
+        val hadNotificationPermission =
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (hadNotificationPermission) {
+            // Android 10+ synthesizes an App Info launcher icon when a non-system app hides its
+            // launcher entry while holding runtime permissions such as POST_NOTIFICATIONS.
+            revokeSelfPermissionOnKill(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val canInstall = runCatching { packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+        hiddenIcon = true
+        when {
+            canInstall -> Toast.makeText(
+                this,
+                "已隐藏图标；若仍显示应用信息图标，请关闭本应用的「安装未知应用」权限",
+                Toast.LENGTH_LONG,
+            ).show()
+            hadNotificationPermission -> toast("已隐藏桌面图标并撤销本应用通知权限")
+            else -> toast("已隐藏桌面图标")
+        }
+        // Omit DONT_KILL_APP so revokeSelfPermissionOnKill and ACTION_PACKAGE_CHANGED take effect immediately.
         packageManager.setComponentEnabledSetting(
             launcher,
-            if (hidden) PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            else PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
-            PackageManager.DONT_KILL_APP,
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            0,
         )
-        hiddenIcon = hidden
     }
 
     private fun saveSettings() {
