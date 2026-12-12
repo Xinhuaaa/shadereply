@@ -273,11 +273,20 @@ public final class ReplyModule extends XposedModule {
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
-        WeChatNotifications.onModuleLoaded(param.getProcessName());
-        if (WeChatNotifications.PACKAGE.equals(param.getProcessName())
-                || (WeChatNotifications.PACKAGE + ":push").equals(param.getProcessName())) {
-            log(Log.INFO, TAG, "ShadeReply loaded in " + param.getProcessName(), null);
+        String process = param.getProcessName();
+        WeChatNotifications.onModuleLoaded(process);
+        QQNotifications.onModuleLoaded(process);
+        if (WeChatNotifications.PACKAGE.equals(process)
+                || (WeChatNotifications.PACKAGE + ":push").equals(process)) {
+            log(Log.INFO, TAG, "ShadeReply loaded in " + process, null);
+        } else if (QQNotifications.PACKAGE.equals(process) || isQQPushProcess(process)) {
+            log(Log.INFO, TAG, "ShadeReply loaded in " + process, null);
         }
+    }
+
+    private static boolean isQQPushProcess(String process) {
+        return process != null && process.startsWith(QQNotifications.PACKAGE + ":")
+                && (process.endsWith(":MSF") || process.endsWith(":push") || process.endsWith(":qzone"));
     }
 
     @Override
@@ -285,6 +294,11 @@ public final class ReplyModule extends XposedModule {
         if (WeChatNotifications.PACKAGE.equals(param.getPackageName())) {
             NotificationDiagnostics.observe(this);
             WeChatNotifications.onPackageReady(this, param.getClassLoader());
+            return;
+        }
+        if (QQNotifications.PACKAGE.equals(param.getPackageName())) {
+            NotificationDiagnostics.observe(this);
+            QQNotifications.onPackageReady(this, param.getClassLoader());
             return;
         }
         if (installed || !param.isFirstPackage() || !SYSTEM_UI.equals(param.getPackageName())) return;
@@ -372,7 +386,7 @@ public final class ReplyModule extends XposedModule {
         });
         hook(dispatchTouch).intercept(chain -> handleShadeTouch(chain, childAtTouch));
         hook(activate).intercept(this::switchShadeReply);
-        installWeChatReplyActionProtection(loader, entry);
+        installReplyActionProtection(loader, entry);
         installOpenReplyPulls(loader, childAtTouch);
         try {
             NotificationMedia.install(this, loader);
@@ -706,22 +720,23 @@ public final class ReplyModule extends XposedModule {
         return started != null && !started.watchingEditor;
     }
 
-    private void installWeChatReplyActionProtection(ClassLoader loader, Class<?> entryType) {
+    private void installReplyActionProtection(ClassLoader loader, Class<?> entryType) {
         try {
             Class<?> floatingReply = loader.loadClass(
                     "com.oplus.systemui.notification.smallreply.SmallWindowReplyController");
             Method posted = method(floatingReply, "onNotificationPosted", entryType, boolean.class);
             hook(posted).intercept(chain -> {
-                if (getSbn.invoke(chain.getArg(0)) instanceof StatusBarNotification sbn
-                        && WeChatNotifications.PACKAGE.equals(sbn.getPackageName())) {
+                if (getSbn.invoke(chain.getArg(0)) instanceof StatusBarNotification sbn) {
                     Notification notification = sbn.getNotification();
                     if (notification.extras.containsKey(NotificationDiagnostics.REVISION)
                             && notification.actions != null) {
                         for (Notification.Action action : notification.actions) {
                             if (textReplyInput(action) != null) {
                                 // ColorOS can replace the entire action array with its floating-window shortcut.
+                                // Both enhanced apps carry REVISION, so keying on the extra covers WeChat and QQ
+                                // without hard-coding a package name.
                                 NotificationDiagnostics.record(this, NotificationDiagnostics.revision(notification),
-                                        "wechat_reply_actions_preserved", "surface=systemui");
+                                        "reply_actions_preserved", "surface=systemui");
                                 return null;
                             }
                         }
