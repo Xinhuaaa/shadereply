@@ -121,7 +121,8 @@ class GestureSettingsActivity : ComponentActivity() {
         savedQQ = QQConfig.read(QQConfig.local(this))
         qq = savedInstanceState?.let {
             QQConfig(it.getBoolean("qq_enabled"), it.getBoolean("qq_bubbles"),
-                it.getBoolean("qq_hide_read"), it.getBoolean("qq_clear_history"))
+                it.getBoolean("qq_hide_read"), it.getBoolean("qq_clear_history"),
+                it.getInt("qq_history_limit", QQConfig.HISTORY_DEFAULT))
         } ?: savedQQ
         savedDetailedLogging = DiagnosticSettings.readLocal(this)
         detailedLogging = savedInstanceState?.getBoolean("detailed_logging", savedDetailedLogging) ?: savedDetailedLogging
@@ -466,6 +467,18 @@ class GestureSettingsActivity : ComponentActivity() {
                 title = "回复后清空收到的消息", checked = qq.clearHistory, enabled = qq.enabled,
                 onCheckedChange = { qq = qq.copy(clearHistory = it) },
             )
+            RowDivider()
+            ListPreference(
+                title = "保留消息条数", cancelButtonText = "取消",
+                entries = QQConfig.HISTORY_OPTIONS.map { count ->
+                    ListPreferenceEntry("$count 条")
+                },
+                selectedIndex = QQConfig.HISTORY_OPTIONS.indexOf(qq.historyLimit),
+                enabled = qq.enabled,
+                onSelectedIndexChange = {
+                    qq = qq.copy(historyLimit = QQConfig.HISTORY_OPTIONS[it])
+                },
+            )
         }
     }
 
@@ -534,6 +547,7 @@ class GestureSettingsActivity : ComponentActivity() {
         outState.putBoolean("qq_bubbles", qq.bubbles)
         outState.putBoolean("qq_hide_read", qq.hideRead)
         outState.putBoolean("qq_clear_history", qq.clearHistory)
+        outState.putInt("qq_history_limit", qq.historyLimit)
         outState.putBoolean("hold", settings.hold())
         outState.putInt("time", settings.holdMs())
         outState.putBoolean("pull", settings.pull())

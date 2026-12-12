@@ -18,6 +18,7 @@ import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Shader
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.BitmapDrawable
@@ -77,7 +78,6 @@ internal object QQNotifications {
     const val SHORTCUT_ICON_VERSION = ACTION + "ICON_VERSION"
     const val REVISION = NotificationDiagnostics.REVISION
     const val MESSAGE_ID = NotificationDiagnostics.MESSAGE_ID
-    const val HISTORY_LIMIT = 7
 
     // Reflection targets.
     private const val API_IMPL = "com.tencent.qqnt.notification.api.impl.QQNotificationApiImpl"
@@ -91,6 +91,16 @@ internal object QQNotifications {
 
     /** QQNT chatType: 1 is a private chat, 2 is a group. */
     private const val CHAT_TYPE_GROUP = 2
+
+    /** The name QQ itself renders for messages we sent; used to recognise our own echo. */
+    private const val SELF_NAME = "我"
+
+    /** How long a sent reply is still recognised as the echo QQ posts for it. */
+    private const val ECHO_WINDOW = 600_000L
+    private const val ECHO_GUARD = 120_000L
+    private val WHITESPACE = Regex("""\s+""")
+    private const val SELF_PREFIX = "我："
+    private const val SELF_PREFIX_TIGHT = "我:"
 
     /** Unread suffix in the title, e.g. "Some group(97条新消息)". */
     private val titleCount = Regex("""^(.+?)\((\d+)条新消息\)$""")
@@ -109,7 +119,7 @@ internal object QQNotifications {
     private val history = LinkedHashMap<String, History>()
     private val stateLock = Any()
 
-    private val self = Person.Builder().setName("我").setKey("shadereply.self").build()
+    private val self = Person.Builder().setName(SELF_NAME).setKey("shadereply.self").build()
 
     private var process = ""
     private var attached = false
@@ -123,6 +133,12 @@ internal object QQNotifications {
     @Volatile
     private var settings = QQConfig()
 
+    @Volatile
+    private var echoTalker: String? = null
+
+    @Volatile
+    private var echoAt = 0L
+
     /** RecentContactInfo fields, resolved once on the first capture. */
     @Volatile
     private var contactFields: List<java.lang.reflect.Field>? = null
@@ -133,6 +149,7 @@ internal object QQNotifications {
         val chatType: Int,
         val conversation: String,
         val sender: String?,
+        val unread: Long,
         val captured: Long,
     )
 
@@ -171,6 +188,7 @@ internal object QQNotifications {
         hookElementBuilder(module, classLoader)
         hookBubbleCancellation(module)
         hookActions(module, classLoader)
+        hookEchoPosts(module)
         module.log(Log.INFO, TAG, "QQ hooks ready ($process)", null)
     }
 
@@ -206,7 +224,12 @@ internal object QQNotifications {
             val postedTag: String? = null
             val id = (chain.getArg(3) as? Int) ?: 0
             val cancel = (chain.getArg(5) as? Boolean) ?: false
-            val enhanced = runCatching { enhance(context, source, taken(), postedTag, id) }
+            val captured = taken()
+            if (isEcho(source)) {
+                trace(module, "qq_echo_dropped", "id=$id")
+                return@intercept null
+            }
+            val enhanced = runCatching { enhance(context, source, captured, postedTag, id) }
                 .onFailure { trace(module, "qq_enhance_failed", it.javaClass.simpleName) }
                 .getOrNull()
             if (enhanced == null) return@intercept chain.proceed()
@@ -276,6 +299,46 @@ internal object QQNotifications {
         }.onFailure {
             module.log(Log.DEBUG, TAG, "Could not hook bubble cancellation", it)
         }
+    }
+
+    /**
+     * QQ announces a message we just sent as a notification of its own, and that one is posted
+     * straight through [NotificationManager] instead of the IQQNotificationApi funnel. Swallowing it
+     * needs a second hook, otherwise SystemUI groups it into the same conversation and the reply
+     * shows up twice.
+     */
+    private fun hookEchoPosts(module: XposedModule) {
+        val untagged = runCatching {
+            NotificationManager::class.java.getDeclaredMethod(
+                "notify",
+                Int::class.javaPrimitiveType,
+                Notification::class.java,
+            )
+        }.getOrNull()
+        val tagged = runCatching {
+            NotificationManager::class.java.getDeclaredMethod(
+                "notify",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Notification::class.java,
+            )
+        }.getOrNull()
+        var hooked = 0
+        for (method in listOfNotNull(untagged, tagged)) {
+            val notification = if (method.parameterCount == 2) 1 else 2
+            runCatching {
+                module.hook(method).intercept { chain ->
+                    val source = chain.getArg(notification) as? Notification
+                    if (source != null && isEcho(source)) {
+                        trace(module, "qq_echo_post_dropped", "")
+                        return@intercept null
+                    }
+                    chain.proceed()
+                }
+                hooked++
+            }.onFailure { module.log(Log.DEBUG, TAG, "Could not hook NotificationManager.notify", it) }
+        }
+        if (hooked == 0) module.log(Log.WARN, TAG, "Could not hook NotificationManager.notify", null)
     }
 
     /**
@@ -351,6 +414,7 @@ internal object QQNotifications {
             val type = Class.forName(RCI, false, contact.javaClass.classLoader)
             val list = listOf(
                 "peerUid", "peerUin", "chatType", "peerName", "remark", "sendNickName", "sendMemberName",
+                "unreadCnt",
             )
                 .mapNotNull { runCatching { type.getField(it) }.getOrNull() }
             contactFields = list
@@ -367,6 +431,7 @@ internal object QQNotifications {
         val name = (values["peerName"] as? String).orEmpty()
         val nick = (values["sendNickName"] as? String).orEmpty()
         val member = (values["sendMemberName"] as? String).orEmpty()
+        val unread = (values["unreadCnt"] as? Number)?.toLong() ?: 0L
         current.set(
             Incoming(
                 talker = talker,
@@ -374,6 +439,7 @@ internal object QQNotifications {
                 chatType = chatType,
                 conversation = remark.ifEmpty { name },
                 sender = member.ifEmpty { nick }.ifEmpty { null },
+                unread = unread,
                 captured = SystemClock.uptimeMillis(),
             )
         )
@@ -389,6 +455,7 @@ internal object QQNotifications {
         if (talker.isBlank()) return
         val uin = (read(info, "getPeerUin") as? Number)?.toLong() ?: 0L
         val chatType = (read(info, "getChatType") as? Int) ?: 1
+        val badge = read(item, "getAlertInfo")?.let { read(it, "getBadge") } as? Number
         current.set(
             Incoming(
                 talker = talker,
@@ -396,6 +463,7 @@ internal object QQNotifications {
                 chatType = chatType,
                 conversation = "",
                 sender = null,
+                unread = badge?.toLong() ?: 0L,
                 captured = SystemClock.uptimeMillis(),
             )
         )
@@ -443,7 +511,11 @@ internal object QQNotifications {
             ?: parsed?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() }
             ?: rawTitle
         val group = chatType == CHAT_TYPE_GROUP
-        val sender = if (group) senderPrefix.matchEntire(rawText) else null
+        val prefix = senderPrefix.matchEntire(rawText)
+        // QQ prefixes messages we sent ourselves with "我： " even in one-to-one chats. Leaving that
+        // prefix in the bubble text would also stop the echo from matching the copy we add locally.
+        val selfEcho = !group && prefix?.groupValues?.get(1)?.trim() == SELF_NAME
+        val sender = if (group || selfEcho) prefix else null
         val messageText = sender?.groupValues?.get(2) ?: rawText
         val senderName = peer.sender ?: sender?.groupValues?.get(1)
 
@@ -455,11 +527,18 @@ internal object QQNotifications {
 
         val icon: Icon? = source.getLargeIcon()
 
-        val participant = Person.Builder()
-            .setName(senderName ?: conversation)
-            .apply { if (group && senderName != null) setKey("$talker#$senderName") else setKey(talker) }
-            .apply { icon?.let(::setIcon) }
-            .build()
+        // A message we sent ourselves comes back with the "我" sender prefix. It must not borrow the
+        // peer's picture, and it must not be added twice: the reply path already put it in the list.
+        val selfAuthored = senderName == SELF_NAME
+        val participant = if (selfAuthored) {
+            self
+        } else {
+            Person.Builder()
+                .setName(senderName ?: conversation)
+                .apply { if (group && senderName != null) setKey("$talker#$senderName") else setKey(talker) }
+                .apply { icon?.let(::setIcon) }
+                .build()
+        }
 
         val message = Notification.MessagingStyle.Message(messageText, whenPosted, participant)
         message.extras.putString(MESSAGE_ID, revision)
@@ -468,12 +547,16 @@ internal object QQNotifications {
         val previous = active(manager, tag, id)
         val entries = synchronized(stateLock) {
             val stored = history[talker]?.takeIf { it.revision == previous?.extras?.getString(REVISION) }
-            val old = stored?.messages ?: previous?.let(::messages).orEmpty()
+            val old = normalize(stored?.messages ?: previous?.let(::messages).orEmpty())
             val duplicate = old.any {
                 it.timestamp == message.timestamp && it.text == message.text &&
                     it.senderPerson?.key == message.senderPerson?.key
-            }
-            val next = if (duplicate) old else (old + message).takeLast(HISTORY_LIMIT)
+            } || (
+                selfAuthored && old.lastOrNull()?.let {
+                    it.senderPerson?.key == self.key && sameBubble(it, message)
+                } == true
+                )
+            val next = if (duplicate) old else mergeDuplicates((old + message).takeLast(settings.historyLimit))
             history[talker] = History(revision, next)
             if (history.size > 64) history.remove(history.keys.first())
             next
@@ -488,6 +571,12 @@ internal object QQNotifications {
                 }
             )
             icon?.let(::setLargeIcon)
+            // QQ puts "(N条新消息)" in the title, which the conversation name strips. Surface it as
+            // the card's sub text instead of letting the information disappear.
+            if (peer.unread > 0) {
+                setSubText("${peer.unread} 条未读")
+                setNumber(peer.unread.toInt())
+            }
             setDeleteIntent(
                 actionIntent(context, DISMISS, talker, chatType, tag, id, revision, source.deleteIntent)
             )
@@ -712,6 +801,13 @@ internal object QQNotifications {
                 trace(module, "action_failed", if (text == null) "read" else "reply")
                 return
             }
+            // Replying implies the conversation has been caught up on, so clear QQ's unread badge
+            // the same way the WeChat reply path does. A failure here must not lose the refresh.
+            if (text != null) runCatching { markRead(talker, chatType) }
+            if (text != null) {
+                echoTalker = talker
+                echoAt = SystemClock.uptimeMillis()
+            }
             val latest = current(manager, tag, id, revision) ?: return
             if (text == null) {
                 manager.cancel(tag, id)
@@ -793,11 +889,100 @@ internal object QQNotifications {
     private fun current(manager: NotificationManager, tag: String?, id: Int, revision: String): Notification? =
         active(manager, tag, id)?.takeIf { it.extras?.getString(REVISION) == revision }
 
-    private fun appendReply(previous: List<Notification.MessagingStyle.Message>, text: String) =
-        (
-            (if (settings.clearHistory) previous.filter { it.senderPerson?.key == self.key } else previous) +
-                Notification.MessagingStyle.Message(text, System.currentTimeMillis(), self)
-            ).takeLast(HISTORY_LIMIT)
+    /**
+     * Older builds stored our own echoes under the peer's [Person], which made the bubble show the
+     * other party's picture. Rewriting them to [self] keeps the neutral avatar and lets the merge
+     * step recognise them as ours.
+     */
+    private fun normalize(
+        messages: List<Notification.MessagingStyle.Message>,
+    ): List<Notification.MessagingStyle.Message> = messages.map { message ->
+        val person = message.senderPerson
+        if (person?.name?.toString() == SELF_NAME && person.key != self.key) {
+            Notification.MessagingStyle.Message(message.text, message.timestamp, self).also { copy ->
+                message.extras?.let { copy.extras.putAll(it) }
+            }
+        } else {
+            message
+        }
+    }
+
+    private fun appendReply(
+        previous: List<Notification.MessagingStyle.Message>,
+        text: String,
+    ): List<Notification.MessagingStyle.Message> {
+        val base = normalize(previous)
+        val kept = if (settings.clearHistory) base.filter { it.senderPerson?.key == self.key } else base
+        // No icon on purpose: SystemUI then falls back to its own default avatar, which is the
+        // neutral grey one rather than the other party's picture.
+        val message = Notification.MessagingStyle.Message(text, System.currentTimeMillis(), self)
+        return mergeDuplicates((kept + message).takeLast(settings.historyLimit))
+    }
+
+    /**
+     * Collapses the two copies of a reply that can end up next to each other: the one we add locally
+     * (keyed shadereply.self, no icon) and QQ's own echo of the same message (keyed by the peer). A
+     * pair only merges when exactly one of the two is ours, so the same text sent twice by us, or
+     * said twice by the other side, still shows up twice.
+     */
+    private fun mergeDuplicates(
+        messages: List<Notification.MessagingStyle.Message>,
+    ): List<Notification.MessagingStyle.Message> {
+        val merged = ArrayList<Notification.MessagingStyle.Message>(messages.size)
+        for (message in messages) {
+            val last = merged.lastOrNull()
+            val mine = message.senderPerson?.key == self.key
+            val lastMine = last?.senderPerson?.key == self.key
+            val echo = last != null && mine != lastMine &&
+                sameBubble(last, message) &&
+                kotlin.math.abs(message.timestamp - last.timestamp) < ECHO_WINDOW
+            if (echo) {
+                // Keep the plain copy: SystemUI draws its neutral default avatar for it, while the
+                // echo carries the conversation picture, which reads as if the peer wrote the reply.
+                if (mine) merged[merged.size - 1] = message
+                continue
+            }
+            merged.add(message)
+        }
+        return merged
+    }
+
+    /**
+     * QQ truncates a multi line message at the first line break when it builds the notification text,
+     * so the echo of our own reply can be a strict prefix of the copy we assembled from the full text.
+     * Whitespace is normalised before comparing for the same reason.
+     */
+    private fun sameBubble(
+        a: Notification.MessagingStyle.Message,
+        b: Notification.MessagingStyle.Message,
+    ): Boolean {
+        val left = a.text.toString().replace(WHITESPACE, " ").trim()
+        val right = b.text.toString().replace(WHITESPACE, " ").trim()
+        if (left == right) return true
+        val shorter = if (left.length < right.length) left else right
+        val longer = if (left.length < right.length) right else left
+        return shorter.isNotEmpty() && longer.startsWith(shorter)
+    }
+
+    /**
+     * QQ posts its own notification for a message we just sent. The reply path already refreshed the
+     * conversation notification with that message, so letting QQ post its copy adds a second bubble
+     * carrying the peer's picture and, on one-to-one chats, a visible "我" prefix.
+     */
+    /**
+     * QQ announces a message we sent from here as a separate notification of its own: the title is
+     * just "我" (or the body starts with "我： ") and the large icon is the conversation picture. It
+     * arrives on a path that does not always run the builder, so this check must not depend on a
+     * captured conversation - the reply window alone is enough to recognise it.
+     */
+    private fun isEcho(source: Notification): Boolean {
+        if (echoTalker == null) return false
+        if (SystemClock.uptimeMillis() - echoAt > ECHO_GUARD) return false
+        val extras = source.extras ?: return false
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        return title == SELF_NAME || text.startsWith(SELF_PREFIX) || text.startsWith(SELF_PREFIX_TIGHT)
+    }
 
     private fun messages(notification: Notification): List<Notification.MessagingStyle.Message> =
         notification.extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle::class.java)
