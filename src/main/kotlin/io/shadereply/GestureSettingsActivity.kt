@@ -28,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -76,14 +77,17 @@ class GestureSettingsActivity : ComponentActivity() {
     private var settings by mutableStateOf(GestureConfig.DEFAULT)
     private var savedWeChat by mutableStateOf(WeChatConfig())
     private var weChat by mutableStateOf(WeChatConfig())
+    private var savedQQ by mutableStateOf(QQConfig())
+    private var qq by mutableStateOf(QQConfig())
     private var savedDetailedLogging by mutableStateOf(false)
     private var detailedLogging by mutableStateOf(false)
     private var activation by mutableStateOf(Activation(ModuleState.CHECKING))
     private var hiddenIcon by mutableStateOf(false)
     private var confirmRestart by mutableStateOf(false)
     private var restartTargets by mutableStateOf<ScopeRestart?>(null)
-    private var bubblePreference by mutableStateOf(-1)
-    private var applyingBubblePreference by mutableStateOf(false)
+    // The system bubble preference is stored per package, so keep one entry per package name.
+    private val bubblePreferences = mutableStateMapOf<String, Int>()
+    private var applyingBubblePreference by mutableStateOf<String?>(null)
     private var restarting by mutableStateOf(false)
     private var statusRequest = 0
 
@@ -114,11 +118,17 @@ class GestureSettingsActivity : ComponentActivity() {
                 it.getInt("wechat_image_mode", WeChatConfig.IMAGE_THUMB), it.getBoolean("wechat_wait_sticker", true),
                 it.getBoolean("wechat_voice_text"))
         } ?: savedWeChat
+        savedQQ = QQConfig.read(QQConfig.local(this))
+        qq = savedInstanceState?.let {
+            QQConfig(it.getBoolean("qq_enabled"), it.getBoolean("qq_bubbles"),
+                it.getBoolean("qq_hide_read"), it.getBoolean("qq_clear_history"))
+        } ?: savedQQ
         savedDetailedLogging = DiagnosticSettings.readLocal(this)
         detailedLogging = savedInstanceState?.getBoolean("detailed_logging", savedDetailedLogging) ?: savedDetailedLogging
         if (savedInstanceState?.getBoolean("confirm_restart") == true) {
             restartTargets = ScopeRestart(savedInstanceState.getBoolean("restart_system_ui"),
-                savedInstanceState.getBoolean("restart_wechat"))
+                savedInstanceState.getBoolean("restart_wechat"),
+                savedInstanceState.getBoolean("restart_qq"))
             confirmRestart = true
         }
         hiddenIcon = packageManager.getComponentEnabledSetting(launcher) ==
@@ -135,7 +145,8 @@ class GestureSettingsActivity : ComponentActivity() {
         Scaffold(
             topBar = { TopAppBar(title = "通知快捷回复", showDivider = false) },
             bottomBar = {
-                if (settings != saved || weChat != savedWeChat || detailedLogging != savedDetailedLogging) {
+                if (settings != saved || weChat != savedWeChat || qq != savedQQ ||
+                    detailedLogging != savedDetailedLogging) {
                     Column(Modifier.fillMaxWidth().navigationBarsPadding()
                         .padding(horizontal = 20.dp, vertical = 10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -170,6 +181,7 @@ class GestureSettingsActivity : ComponentActivity() {
             PullSettings()
         }
         SettingsSection("微信通知") { WeChatSettings() }
+        SettingsSection("QQ 通知") { QQSettings() }
         SettingsSection("模块管理") { ModuleSettings() }
     }
 
@@ -207,6 +219,7 @@ class GestureSettingsActivity : ComponentActivity() {
             ArrowPreference(title = "恢复默认设置", onClick = {
                 settings = GestureConfig.DEFAULT
                 weChat = WeChatConfig()
+                qq = QQConfig()
                 detailedLogging = false
             })
             RowDivider()
@@ -240,7 +253,7 @@ class GestureSettingsActivity : ComponentActivity() {
             title = "重启作用域",
             summary = targets?.let {
                 "将重启${it.description()}。" +
-                    (if (it.weChat) "微信会重新打开。" else "状态栏和通知栏会暂时隐藏。") +
+                    (if (it.weChat || it.qq) "应用会重新打开。" else "状态栏和通知栏会暂时隐藏。") +
                     "首次使用需授予 Root 权限。"
             },
             onDismissRequest = { confirmRestart = false },
@@ -369,10 +382,14 @@ class GestureSettingsActivity : ComponentActivity() {
                     ListPreferenceEntry("仅所选对话"),
                     ListPreferenceEntry("所有支持的对话"),
                 ),
-                selectedIndex = bubbleModes.indexOf(bubblePreference),
-                onSelectedIndexChange = { applyBubblePreference(bubbleModes[it]) },
+                selectedIndex = bubbleModes.indexOf(
+                    bubblePreferences[WeChatNotifications.PACKAGE] ?: -1
+                ),
+                onSelectedIndexChange = {
+                    applyBubblePreference(WeChatNotifications.PACKAGE, bubbleModes[it])
+                },
                 enabled = weChat.enabled && weChat.bubbles,
-                onExpandedChange = { if (it) readBubblePreference() },
+                onExpandedChange = { if (it) readBubblePreference(WeChatNotifications.PACKAGE) },
             )
             RowDivider()
             SwitchPreference(
@@ -404,6 +421,50 @@ class GestureSettingsActivity : ComponentActivity() {
                 title = "语音自动转文字", checked = weChat.voiceText, enabled = weChat.enabled,
                 summary = "调用微信的语音转文字服务，完成后更新通知",
                 onCheckedChange = { weChat = weChat.copy(voiceText = it) },
+            )
+        }
+    }
+
+    @Composable
+    private fun QQSettings() {
+        Group {
+            SwitchPreference(
+                title = "QQ 通知进化", checked = qq.enabled,
+                summary = "对话样式、合并消息记录、快捷回复和标为已读。首次启用需在 LSPosed 勾选 QQ 并重启 QQ。",
+                onCheckedChange = { qq = qq.copy(enabled = it) },
+            )
+            RowDivider()
+            SwitchPreference(
+                title = "原生聊天气泡", checked = qq.bubbles, enabled = qq.enabled,
+                summary = "QQ 通知本身不带气泡，开启后把该对话加入气泡。系统气泡设置可选「仅所选对话」。",
+                onCheckedChange = { qq = qq.copy(bubbles = it) },
+            )
+            RowDivider()
+            ListPreference(
+                title = "系统气泡设置", cancelButtonText = "取消",
+                entries = listOf(
+                    ListPreferenceEntry("不允许气泡"),
+                    ListPreferenceEntry("仅所选对话"),
+                    ListPreferenceEntry("所有支持的对话"),
+                ),
+                selectedIndex = bubbleModes.indexOf(
+                    bubblePreferences[QQNotifications.PACKAGE] ?: -1
+                ),
+                onSelectedIndexChange = {
+                    applyBubblePreference(QQNotifications.PACKAGE, bubbleModes[it])
+                },
+                enabled = qq.enabled && qq.bubbles,
+                onExpandedChange = { if (it) readBubblePreference(QQNotifications.PACKAGE) },
+            )
+            RowDivider()
+            SwitchPreference(
+                title = "隐藏「标为已读」", checked = qq.hideRead, enabled = qq.enabled,
+                onCheckedChange = { qq = qq.copy(hideRead = it) },
+            )
+            RowDivider()
+            SwitchPreference(
+                title = "回复后清空收到的消息", checked = qq.clearHistory, enabled = qq.enabled,
+                onCheckedChange = { qq = qq.copy(clearHistory = it) },
             )
         }
     }
@@ -469,6 +530,10 @@ class GestureSettingsActivity : ComponentActivity() {
         outState.putInt("wechat_image_mode", weChat.imageMode)
         outState.putBoolean("wechat_wait_sticker", weChat.waitSticker)
         outState.putBoolean("wechat_voice_text", weChat.voiceText)
+        outState.putBoolean("qq_enabled", qq.enabled)
+        outState.putBoolean("qq_bubbles", qq.bubbles)
+        outState.putBoolean("qq_hide_read", qq.hideRead)
+        outState.putBoolean("qq_clear_history", qq.clearHistory)
         outState.putBoolean("hold", settings.hold())
         outState.putInt("time", settings.holdMs())
         outState.putBoolean("pull", settings.pull())
@@ -477,6 +542,7 @@ class GestureSettingsActivity : ComponentActivity() {
         outState.putBoolean("confirm_restart", confirmRestart)
         outState.putBoolean("restart_system_ui", restartTargets?.systemUi == true)
         outState.putBoolean("restart_wechat", restartTargets?.weChat == true)
+        outState.putBoolean("restart_qq", restartTargets?.qq == true)
         super.onSaveInstanceState(outState)
     }
 
@@ -508,7 +574,8 @@ class GestureSettingsActivity : ComponentActivity() {
             val scope = service.scope
             val running = service.runningTargets.filter { target ->
                 target.processName in scope ||
-                    (WeChatNotifications.PACKAGE in scope && target.processName == "${WeChatNotifications.PACKAGE}:push")
+                    (WeChatNotifications.PACKAGE in scope && target.processName == "${WeChatNotifications.PACKAGE}:push") ||
+                    (QQNotifications.PACKAGE in scope && target.processName.startsWith("${QQNotifications.PACKAGE}:"))
             }
             when {
                 scope.isEmpty() -> ModuleState.NO_SCOPE
@@ -535,7 +602,11 @@ class GestureSettingsActivity : ComponentActivity() {
         serviceWorker.execute {
             val targets = runCatching {
                 val scope = service.scope
-                ScopeRestart(ModuleApplication.SYSTEM_UI in scope, WeChatNotifications.PACKAGE in scope)
+                ScopeRestart(
+                    ModuleApplication.SYSTEM_UI in scope,
+                    WeChatNotifications.PACKAGE in scope,
+                    QQNotifications.PACKAGE in scope,
+                )
             }.getOrNull()
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
@@ -571,28 +642,33 @@ class GestureSettingsActivity : ComponentActivity() {
     // The system uses 0 for none, 1 for all and 2 for selected conversations.
     private val bubbleModes = listOf(0, 2, 1)
 
-    private fun readBubblePreference() {
-        if (applyingBubblePreference) return
+    private fun readBubblePreference(packageName: String) {
+        if (applyingBubblePreference != null) return
         serviceWorker.execute {
             val uid = runCatching {
-                packageManager.getPackageUid(WeChatNotifications.PACKAGE, PackageManager.PackageInfoFlags.of(0))
+                packageManager.getPackageUid(packageName, PackageManager.PackageInfoFlags.of(0))
             }.getOrNull()
-            val preference = uid?.let(WeChatBubbleSettings::read) ?: -1
+            val preference = uid?.let { BubbleSettings.read(packageName, it) } ?: -1
             runOnUiThread {
-                if (!isDestroyed && !applyingBubblePreference) bubblePreference = preference
+                if (!isDestroyed && applyingBubblePreference == null) {
+                    bubblePreferences[packageName] = preference
+                }
             }
         }
     }
 
-    private fun applyBubblePreference(value: Int) {
-        if (applyingBubblePreference) return
-        applyingBubblePreference = true
+    private fun applyBubblePreference(packageName: String, value: Int) {
+        if (applyingBubblePreference != null) return
+        applyingBubblePreference = packageName
         serviceWorker.execute {
-            val saved = WeChatBubbleSettings.apply(android.os.Process.myUid() / 100_000, value)
+            val saved = BubbleSettings.apply(
+                packageName, android.os.Process.myUid() / 100_000, value
+            )
             runOnUiThread {
                 if (!isDestroyed) {
-                    applyingBubblePreference = false
-                    if (saved) bubblePreference = value else toast("无法保存系统气泡设置，请检查 Root 授权")
+                    applyingBubblePreference = null
+                    if (saved) bubblePreferences[packageName] = value
+                    else toast("无法保存系统气泡设置，请检查 Root 授权")
                 }
             }
         }
@@ -638,16 +714,20 @@ class GestureSettingsActivity : ComponentActivity() {
         val gestureSaved = settings == saved || settings.save(this)
         val changedWeChat = weChat != savedWeChat
         val weChatSaved = !changedWeChat || weChat.save(WeChatConfig.local(this))
+        val changedQQ = qq != savedQQ
+        val qqSaved = !changedQQ || qq.save(QQConfig.local(this))
         val changedLogging = detailedLogging != savedDetailedLogging
         val loggingSaved = !changedLogging || DiagnosticSettings.saveLocal(this, detailedLogging)
         if (gestureSaved) saved = settings
         if (weChatSaved) savedWeChat = weChat
+        if (qqSaved) savedQQ = qq
         if (loggingSaved) savedDetailedLogging = detailedLogging
         val weChatSynced = !changedWeChat || !weChatSaved || module.syncWeChatSettings()
+        val qqSynced = !changedQQ || !qqSaved || module.syncQQSettings()
         val loggingSynced = !changedLogging || !loggingSaved || module.syncDiagnosticSettings()
         when {
-            !gestureSaved || !weChatSaved || !loggingSaved -> toast("部分设置保存失败，请重试")
-            !weChatSynced || !loggingSynced -> toast("设置已保存，连接 LSPosed 后同步")
+            !gestureSaved || !weChatSaved || !qqSaved || !loggingSaved -> toast("部分设置保存失败，请重试")
+            !weChatSynced || !qqSynced || !loggingSynced -> toast("设置已保存，连接 LSPosed 后同步")
             else -> toast("设置已保存")
         }
     }

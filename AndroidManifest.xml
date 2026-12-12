@@ -56,6 +56,7 @@
     </application>
     <queries>
         <package android:name="com.tencent.mm" />
+        <package android:name="com.tencent.mobileqq" />
         <package android:name="com.android.systemui" />
     </queries>
 </manifest>

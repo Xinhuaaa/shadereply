@@ -1,0 +1,867 @@
+package io.shadereply
+
+import android.app.AppComponentFactory
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Person
+import android.app.RemoteInput
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Shader
+import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Icon
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PersistableBundle
+import android.os.Process
+import android.os.SystemClock
+import android.os.UserHandle
+import android.util.Log
+import io.github.libxposed.api.XposedModule
+import java.security.MessageDigest
+import java.util.UUID
+
+/**
+ * QQ notification enhancement.
+ *
+ * Unlike WeChat, every QQ reflection target can be located by name, so no DexKit scan is needed:
+ *  - the only notification funnel is showNotification(...) on [API_IMPL], reachable via QRoute;
+ *  - replies go through [SEND_HELPER].sendText(peerUid, chatType, content);
+ *  - mark-as-read goes through [CHATS_UTIL].clearUnreadCount(peerUid, chatType, guildId).
+ *
+ * Conversation identity (peerUid / chatType / group name / sender) is captured while QQ assembles
+ * the notification, so it never depends on reverse-parsing the title. A notification without a
+ * captured conversation is left untouched. The title regex only supplies the group name on the
+ * MsgNotifyItem path, which carries no nickname field.
+ */
+internal object QQNotifications {
+
+    const val PACKAGE = "com.tencent.mobileqq"
+    const val TAG = "ShadeReplyQQ"
+
+    /** Ordinary message channel; group messages use it too in the tested build. */
+    const val CHANNEL = "CHANNEL_ID_SHOW_BADGE"
+
+    /** Dedicated group channel, only used by some builds. */
+    const val GROUP_CHANNEL = "CHANNEL_ID_GROUP_MSG"
+
+    /** QQ's own notification receiver: not exported and has no intent filter. */
+    const val RECEIVER = "com.tencent.qqnt.notification.logic.NotificationBroadcastReceiver"
+
+    /** QQ launcher activity, used as the target of shortcuts and bubbles. */
+    const val LAUNCHER = "com.tencent.mobileqq.activity.SplashActivity"
+
+    /** Retag QQ applies to its own notification click intents. */
+    private const val MAIN_ACTION = "com.tencent.mobileqq.action.MAINACTIVITY"
+
+    const val ACTION = "io.shadereply.notification."
+    const val REPLY = ACTION + "REPLY"
+    const val READ = ACTION + "READ"
+    const val DISMISS = ACTION + "DISMISS"
+    const val KEY_TEXT = ACTION + "TEXT"
+    const val CONVERSATION = ACTION + "CONVERSATION"
+    const val SHORTCUT_ICON_VERSION = ACTION + "ICON_VERSION"
+    const val REVISION = NotificationDiagnostics.REVISION
+    const val MESSAGE_ID = NotificationDiagnostics.MESSAGE_ID
+    const val HISTORY_LIMIT = 7
+
+    // Reflection targets.
+    private const val API_IMPL = "com.tencent.qqnt.notification.api.impl.QQNotificationApiImpl"
+    private const val BUILDER = "com.tencent.qqnt.notification.struct.NotificationElementBuilder"
+    private const val MSG_BUILDER = "com.tencent.qqnt.notification.struct.MsgNotificationElementBuilder"
+    private const val RCI = "com.tencent.qqnt.kernel.nativeinterface.RecentContactInfo"
+    private const val MSG_ITEM = "com.tencent.qqnt.kernel.nativeinterface.MsgNotifyItem"
+    private const val ROUTE = "com.tencent.mobileqq.qroute.QRoute"
+    private const val SEND_HELPER = "com.tencent.qqnt.aio.api.IMsgSendHelper"
+    private const val CHATS_UTIL = "com.tencent.qqnt.chats.api.IChatsUtil"
+
+    /** QQNT chatType: 1 is a private chat, 2 is a group. */
+    private const val CHAT_TYPE_GROUP = 2
+
+    /** Unread suffix in the title, e.g. "Some group(97条新消息)". */
+    private val titleCount = Regex("""^(.+?)\((\d+)条新消息\)$""")
+
+    /** Sender prefix in a group body, e.g. "CXH: 自己解锁的adb". */
+    private val senderPrefix = Regex("""^(.{1,80}?)[：:]\s+([\s\S]+)$""")
+
+    /** These titles belong to QQ's own aggregate notification, not to a conversation. */
+    private val summaryTitles = setOf("QQ", "手机QQ", "QQ消息", "消息")
+
+    private val main = Handler(Looper.getMainLooper())
+
+    /** Conversation captured inside the element builder, read back by showNotification. */
+    private val current = ThreadLocal<Incoming>()
+
+    private val history = LinkedHashMap<String, History>()
+    private val stateLock = Any()
+
+    private val self = Person.Builder().setName("我").setKey("shadereply.self").build()
+
+    private var process = ""
+    private var attached = false
+    private var loader: ClassLoader? = null
+
+    @Volatile
+    private var app: Context? = null
+
+    private var preferenceListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+
+    @Volatile
+    private var settings = QQConfig()
+
+    /** RecentContactInfo fields, resolved once on the first capture. */
+    @Volatile
+    private var contactFields: List<java.lang.reflect.Field>? = null
+
+    private data class Incoming(
+        val talker: String,
+        val uin: Long,
+        val chatType: Int,
+        val conversation: String,
+        val sender: String?,
+        val captured: Long,
+    )
+
+    private data class History(val revision: String, val messages: List<Notification.MessagingStyle.Message>)
+
+    @JvmStatic
+    fun onModuleLoaded(processName: String) {
+        process = processName
+    }
+
+    @JvmStatic
+    fun onPackageReady(module: XposedModule, classLoader: ClassLoader) {
+        if (attached || !isOurProcess(process)) return
+        runCatching {
+            loader = classLoader
+            val prefs = module.getRemotePreferences(QQConfig.GROUP)
+            val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+                main.post { settings = QQConfig.read(prefs) }
+            }
+            preferenceListener = listener
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+            settings = QQConfig.read(prefs)
+            attach(module, classLoader)
+            attached = true
+            module.log(Log.INFO, TAG, "QQ notification settings loaded ($process), enabled=${settings.enabled}", null)
+        }.onFailure {
+            module.log(Log.WARN, TAG, "Could not attach to QQ ($process)", it)
+        }
+    }
+
+    private fun isOurProcess(name: String): Boolean =
+        name == PACKAGE || name.startsWith("$PACKAGE:")
+
+    private fun attach(module: XposedModule, classLoader: ClassLoader) {
+        hookShowNotification(module, classLoader)
+        hookElementBuilder(module, classLoader)
+        hookBubbleCancellation(module)
+        hookActions(module, classLoader)
+        module.log(Log.INFO, TAG, "QQ hooks ready ($process)", null)
+    }
+
+    // ---------------------------------------------------------------- hooks
+
+    /**
+     * Hooks QQ's only notification funnel. QQ hands the notify call to a queue, but the same
+     * Notification object reference travels with it, so replacing the argument here takes effect.
+     */
+    private fun hookShowNotification(module: XposedModule, classLoader: ClassLoader) {
+        val impl = Class.forName(API_IMPL, false, classLoader)
+        val show = impl.getDeclaredMethod(
+            "showNotification",
+            Context::class.java,
+            String::class.java,
+            String::class.java,
+            Int::class.javaPrimitiveType,
+            Notification::class.java,
+            Boolean::class.javaPrimitiveType,
+        )
+        module.hook(show).intercept { chain ->
+            val context = chain.getArg(0) as? Context
+            if (context != null && app == null) app = context.applicationContext
+            val source = chain.getArg(4) as? Notification
+            if (context == null || source == null || !settings.enabled) {
+                return@intercept chain.proceed()
+            }
+            if (source.extras?.containsKey(REVISION) == true) return@intercept chain.proceed()
+            val uniqueId = chain.getArg(1) as? String ?: ""
+            // QQ passes a constant literal tag to this funnel, but the queued notify() call it makes
+            // is the untagged overload, so the posted notification's real tag is always null. Every
+            // lookup below has to use that null, otherwise activeNotifications never matches.
+            val postedTag: String? = null
+            val id = (chain.getArg(3) as? Int) ?: 0
+            val cancel = (chain.getArg(5) as? Boolean) ?: false
+            val enhanced = runCatching { enhance(context, source, taken(), postedTag, id) }
+                .onFailure { trace(module, "qq_enhance_failed", it.javaClass.simpleName) }
+                .getOrNull()
+            if (enhanced == null) return@intercept chain.proceed()
+            chain.proceed(arrayOf(context, uniqueId, chain.getArg(2), id, enhanced, cancel))
+        }
+    }
+
+    /**
+     * Captures the RecentContactInfo while QQ assembles the notification. The builder and
+     * showNotification run on the same call stack, so a ThreadLocal is enough.
+     */
+    private fun hookElementBuilder(module: XposedModule, classLoader: ClassLoader) {
+        // QQ has two assembly paths, each with its own builder:
+        //   RecentContactInfo path -> struct/NotificationElementBuilder.b()
+        //   MsgNotifyItem path     -> struct/MsgNotificationElementBuilder.a()
+        // Hook both; one missing must not affect the other.
+        val targets = listOf(
+            BUILDER to "b",
+            MSG_BUILDER to "a",
+        )
+        var hooked = 0
+        targets.forEach { (name, method) ->
+            runCatching {
+                val builder = Class.forName(name, false, classLoader)
+                val build = builder.getDeclaredMethod(method)
+                module.hook(build).intercept { chain ->
+                    val result = chain.proceed()
+                    runCatching { capture(chain.thisObject) }
+                        .onFailure { trace(module, "qq_capture_failed", it.javaClass.simpleName) }
+                    result
+                }
+                hooked++
+            }.onFailure {
+                module.log(Log.DEBUG, TAG, "Could not hook $name.$method()", it)
+            }
+        }
+        if (hooked == 0) module.log(Log.WARN, TAG, "Could not hook any QQ notification builder", null)
+    }
+
+    /** Keeps bubbles alive: expanding one makes QQ or the system cancelAsUser the original. */
+    private fun hookBubbleCancellation(module: XposedModule) {
+        runCatching {
+            val method = NotificationManager::class.java.getDeclaredMethod(
+                "cancelAsUser",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                UserHandle::class.java,
+            )
+            module.hook(method).intercept { chain ->
+                val manager = chain.thisObject as? NotificationManager
+                val tag = chain.getArg(0) as? String
+                val id = (chain.getArg(1) as? Int) ?: 0
+                val user = chain.getArg(2) as? UserHandle
+                if (manager != null && user == Process.myUserHandle() &&
+                    settings.enabled && settings.bubbles
+                ) {
+                    val active = manager.activeNotifications.firstOrNull { it.tag == tag && it.id == id }
+                    val posted = active?.notification
+                    if (posted != null && posted.flags and Notification.FLAG_BUBBLE != 0 &&
+                        posted.extras?.containsKey(REVISION) == true
+                    ) {
+                        return@intercept null
+                    }
+                }
+                chain.proceed()
+            }
+        }.onFailure {
+            module.log(Log.DEBUG, TAG, "Could not hook bubble cancellation", it)
+        }
+    }
+
+    /**
+     * Lets the QQ process instantiate our receiver. It reuses the NotificationBroadcastReceiver
+     * component name QQ already declares, whose only purpose here is to bring the process up.
+     */
+    private fun hookActions(module: XposedModule, classLoader: ClassLoader) {
+        val method = runCatching {
+            val factory = Class.forName("androidx.core.app.CoreComponentFactory", false, classLoader)
+            factory.getDeclaredMethod(
+                "instantiateReceiver",
+                ClassLoader::class.java,
+                String::class.java,
+                Intent::class.java,
+            )
+        }.getOrElse {
+            runCatching {
+                AppComponentFactory::class.java.getDeclaredMethod(
+                    "instantiateReceiver",
+                    ClassLoader::class.java,
+                    String::class.java,
+                    Intent::class.java,
+                )
+            }.getOrNull()
+        } ?: run {
+            module.log(Log.WARN, TAG, "Could not find instantiateReceiver on QQ", null)
+            return
+        }
+        module.hook(method).intercept { chain ->
+            val name = chain.getArg(1) as? String
+            val intent = chain.getArg(2) as? Intent
+            if (name != RECEIVER || intent?.component != ComponentName(PACKAGE, RECEIVER)) {
+                return@intercept chain.proceed()
+            }
+            when (intent.action) {
+                REPLY, READ, DISMISS -> object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent) {
+                        receiveAction(module, this, context, intent)
+                    }
+                }
+                else -> chain.proceed()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- capture
+
+    private fun capture(builder: Any?) {
+        if (builder == null) return
+        val loader = builder.javaClass.classLoader
+        val contactType = runCatching { Class.forName(RCI, false, loader) }.getOrNull()
+        val itemType = runCatching { Class.forName(MSG_ITEM, false, loader) }.getOrNull()
+        // The two builders keep their payload in differently named fields (RecentContactInfo in
+        // `b`, MsgNotifyItem in `a`), so dispatch on the declared type instead of the field name.
+        for (field in builder.javaClass.declaredFields) {
+            runCatching { field.isAccessible = true }
+            val value = runCatching { field.get(builder) }.getOrNull() ?: continue
+            when {
+                contactType != null && contactType.isInstance(value) -> {
+                    captureContact(value)
+                    return
+                }
+                itemType != null && itemType.isInstance(value) -> {
+                    captureItem(value)
+                    return
+                }
+            }
+        }
+    }
+
+    private fun captureContact(contact: Any) {
+        val fields = contactFields ?: run {
+            val type = Class.forName(RCI, false, contact.javaClass.classLoader)
+            val list = listOf(
+                "peerUid", "peerUin", "chatType", "peerName", "remark", "sendNickName", "sendMemberName",
+            )
+                .mapNotNull { runCatching { type.getField(it) }.getOrNull() }
+            contactFields = list
+            list
+        }
+        val values = fields.associate { field ->
+            field.name to runCatching { field.get(contact) }.getOrNull()
+        }
+        val talker = values["peerUid"] as? String ?: return
+        if (talker.isBlank()) return
+        val uin = (values["peerUin"] as? Number)?.toLong() ?: 0L
+        val chatType = (values["chatType"] as? Int) ?: 1
+        val remark = (values["remark"] as? String).orEmpty()
+        val name = (values["peerName"] as? String).orEmpty()
+        val nick = (values["sendNickName"] as? String).orEmpty()
+        val member = (values["sendMemberName"] as? String).orEmpty()
+        current.set(
+            Incoming(
+                talker = talker,
+                uin = uin,
+                chatType = chatType,
+                conversation = remark.ifEmpty { name },
+                sender = member.ifEmpty { nick }.ifEmpty { null },
+                captured = SystemClock.uptimeMillis(),
+            )
+        )
+    }
+
+    /**
+     * MsgNotifyItem path: identity lives in msgInfo, but there is no nickname or remark, so
+     * enhance() falls back to the title regex for the conversation name.
+     */
+    private fun captureItem(item: Any) {
+        val info = read(item, "getMsgInfo") ?: return
+        val talker = read(info, "getPeerUid") as? String ?: return
+        if (talker.isBlank()) return
+        val uin = (read(info, "getPeerUin") as? Number)?.toLong() ?: 0L
+        val chatType = (read(info, "getChatType") as? Int) ?: 1
+        current.set(
+            Incoming(
+                talker = talker,
+                uin = uin,
+                chatType = chatType,
+                conversation = "",
+                sender = null,
+                captured = SystemClock.uptimeMillis(),
+            )
+        )
+    }
+
+    /**
+     * Consumes the captured identity. The entry is dropped either way, so a builder run that never
+     * ends in showNotification cannot let the next notification inherit a stale conversation. The
+     * age check additionally covers a builder and a post running on different threads of the queue.
+     */
+    private fun taken(): Incoming? {
+        val entry = current.get() ?: return null
+        current.remove()
+        return entry.takeIf { SystemClock.uptimeMillis() - it.captured < 2_000 }
+    }
+
+    private fun read(target: Any, method: String): Any? =
+        runCatching { target.javaClass.getMethod(method).invoke(target) }.getOrNull()
+
+    // ------------------------------------------------------------- enhance
+
+    private fun enhance(
+        context: Context,
+        source: Notification,
+        incoming: Incoming?,
+        tag: String?,
+        id: Int,
+    ): Notification? {
+        val extras = source.extras ?: return null
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        if (rawTitle.isEmpty() || rawTitle in summaryTitles) return null
+        if (source.contentIntent == null) return null
+        if (source.flags and Notification.FLAG_GROUP_SUMMARY != 0) return null
+        val channel = source.channelId
+        if (channel != null && channel != CHANNEL && channel != GROUP_CHANNEL) return null
+
+        // Without the assembled conversation there is no peer to reply or mark read for, and the
+        // title alone is a display name, so leave QQ's own notification untouched.
+        val peer = incoming ?: return null
+        val chatType = peer.chatType
+        val parsed = titleCount.matchEntire(rawTitle)
+        // The MsgNotifyItem path carries no remark or nickname, so fall back to the title.
+        val conversation = peer.conversation.takeIf { it.isNotBlank() }
+            ?: parsed?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() }
+            ?: rawTitle
+        val group = chatType == CHAT_TYPE_GROUP
+        val sender = if (group) senderPrefix.matchEntire(rawText) else null
+        val messageText = sender?.groupValues?.get(2) ?: rawText
+        val senderName = peer.sender ?: sender?.groupValues?.get(1)
+
+        val talker = peer.talker
+        val key = conversationId(talker)
+        val revision = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val whenPosted = source.`when`.takeIf { it in 1..now + 60_000 } ?: now
+
+        val icon: Icon? = source.getLargeIcon()
+
+        val participant = Person.Builder()
+            .setName(senderName ?: conversation)
+            .apply { if (group && senderName != null) setKey("$talker#$senderName") else setKey(talker) }
+            .apply { icon?.let(::setIcon) }
+            .build()
+
+        val message = Notification.MessagingStyle.Message(messageText, whenPosted, participant)
+        message.extras.putString(MESSAGE_ID, revision)
+
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return null
+        val previous = active(manager, tag, id)
+        val entries = synchronized(stateLock) {
+            val stored = history[talker]?.takeIf { it.revision == previous?.extras?.getString(REVISION) }
+            val old = stored?.messages ?: previous?.let(::messages).orEmpty()
+            val duplicate = old.any {
+                it.timestamp == message.timestamp && it.text == message.text &&
+                    it.senderPerson?.key == message.senderPerson?.key
+            }
+            val next = if (duplicate) old else (old + message).takeLast(HISTORY_LIMIT)
+            history[talker] = History(revision, next)
+            if (history.size > 64) history.remove(history.keys.first())
+            next
+        }
+
+        return Notification.Builder.recoverBuilder(context, source.clone()).apply {
+            setStyle(
+                Notification.MessagingStyle(self).apply {
+                    setGroupConversation(group)
+                    if (group) setConversationTitle(conversation)
+                    entries.forEach(::addMessage)
+                }
+            )
+            icon?.let(::setLargeIcon)
+            setDeleteIntent(
+                actionIntent(context, DISMISS, talker, chatType, tag, id, revision, source.deleteIntent)
+            )
+
+            val actions = source.actions.orEmpty().toMutableList()
+            if (actions.none { action -> action.remoteInputs.orEmpty().any { it.allowFreeFormInput } }) {
+                actions += Notification.Action.Builder(
+                    Icon.createWithResource(context, android.R.drawable.ic_menu_send),
+                    "回复",
+                    actionIntent(context, REPLY, talker, chatType, tag, id, revision),
+                )
+                    .addRemoteInput(RemoteInput.Builder(KEY_TEXT).setLabel("输入回复内容").build())
+                    .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
+                    .setAllowGeneratedReplies(false)
+                    .setAuthenticationRequired(true)
+                    .build()
+            }
+            if (!settings.hideRead) {
+                actions += Notification.Action.Builder(
+                    Icon.createWithResource(context, android.R.drawable.ic_menu_view),
+                    "标为已读",
+                    actionIntent(context, READ, talker, chatType, tag, id, revision),
+                )
+                    .setSemanticAction(Notification.Action.SEMANTIC_ACTION_MARK_AS_READ)
+                    .setAuthenticationRequired(true)
+                    .build()
+            }
+            setActions(*actions.toTypedArray())
+
+            // A shortcut failure must never cost the notification itself.
+            runCatching {
+                addConversationShortcut(
+                    context, key, talker, chatType, peer.uin, conversation, participant, icon,
+                )
+            }
+        }.build().also {
+            // Builder.extras is a deprecated compatibility field that build() overwrites from
+            // mUserExtras, so the extras are written into the finished Notification instead.
+            it.extras.putString(CONVERSATION, key)
+            it.extras.putString(REVISION, revision)
+        }
+    }
+
+    private fun Notification.Builder.addConversationShortcut(
+        context: Context,
+        key: String,
+        talker: String,
+        chatType: Int,
+        uin: Long,
+        label: String,
+        participant: Person,
+        icon: Icon?,
+    ) {
+        val shortcuts = context.getSystemService(ShortcutManager::class.java) ?: return
+        val existing = runCatching {
+            shortcuts.getShortcuts(ShortcutManager.FLAG_MATCH_DYNAMIC or ShortcutManager.FLAG_MATCH_CACHED)
+                .firstOrNull { it.id == key }
+        }.getOrNull()
+        val activity = ComponentName(PACKAGE, LAUNCHER)
+        // QQ builds its own notification click target the same way: the alias launcher intent plus
+        // the peer extras its processor reads. A bare data URI would be ignored and only drop the
+        // user on the conversation list.
+        val chat = runCatching {
+            val splash = Class.forName(LAUNCHER, false, loader)
+            splash.getMethod("getAliasIntent", Context::class.java).invoke(null, context) as Intent
+        }.getOrElse { Intent(Intent.ACTION_VIEW).setClassName(PACKAGE, LAUNCHER) }
+            .putExtra("key_peerId", talker)
+            .putExtra("key_peerUin", uin)
+            .putExtra("key_chat_type", chatType)
+            .putExtra("entrance", 6)
+            .putExtra("key_notification_click_action", true)
+            .putExtra("key_chat_name", label)
+            .let { intent ->
+                // QQ's own intent processor runs the click intent through BaseAIOUtils and retags it,
+                // so a shortcut built without that step lands on the splash page instead of the chat.
+                runCatching {
+                    val utils = Class.forName("com.tencent.mobileqq.activity.aio.BaseAIOUtils", false, loader)
+                    val prepare = utils.getMethod("g", Intent::class.java, IntArray::class.java)
+                    prepare.invoke(null, intent, IntArray(0)) as Intent
+                }.getOrElse { intent }
+                    .setAction(MAIN_ACTION)
+            }
+        val iconVersion = if (icon == null) 1 else 3
+        // Refresh an existing shortcut in place: Android keeps the user's per-conversation bubble
+        // setting on it, so replacing it outright would discard that choice.
+        val stale = existing?.isEnabled != true || existing.shortLabel?.toString() != label.take(40) ||
+            (existing.extras?.getInt(SHORTCUT_ICON_VERSION) ?: 0) < iconVersion
+        if (stale) {
+            val shortcutIcon = icon?.let { adaptiveShortcutIcon(context, it) }
+                ?: Icon.createWithResource(context, context.applicationInfo.icon)
+            val info = ShortcutInfo.Builder(context, key)
+                .setShortLabel(label.take(40))
+                .setLongLabel(label.take(80))
+                .setIcon(shortcutIcon)
+                .setActivity(activity)
+                .setIntent(chat)
+                .setPerson(participant)
+                .setLongLived(true)
+                .setExtras(PersistableBundle().apply { putInt(SHORTCUT_ICON_VERSION, iconVersion) })
+                .build()
+            runCatching {
+                if (existing?.isEnabled == true) shortcuts.updateShortcuts(listOf(info))
+                else shortcuts.pushDynamicShortcut(info)
+            }
+        }
+        setShortcutId(key)
+        if (settings.bubbles) {
+            runCatching {
+                setBubbleMetadata(
+                    Notification.BubbleMetadata.Builder(key)
+                        .setDesiredHeight(560)
+                        .setAutoExpandBubble(false)
+                        .setSuppressNotification(false)
+                        .build()
+                )
+            }
+        }
+    }
+
+    /**
+     * Fits the avatar into the visible part of an adaptive icon. The launcher mask crops the outer
+     * extra-inset margin, so the bitmap is centred in the 2/3 viewport and its edges are clamped
+     * into the bleed area instead of being cut off.
+     */
+    private fun adaptiveShortcutIcon(context: Context, source: Icon): Icon? {
+        val appIcon = Icon.createWithResource(context, context.applicationInfo.icon)
+        val loaded = source.loadDrawable(context) ?: return appIcon
+        val drawable = if (loaded is BitmapDrawable && loaded.bitmap.config == Bitmap.Config.HARDWARE) {
+            BitmapDrawable(context.resources, loaded.bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return appIcon)
+        } else {
+            loaded
+        }
+        if (drawable is AdaptiveIconDrawable) return source
+        val width = drawable.intrinsicWidth.coerceAtLeast(1)
+        val height = drawable.intrinsicHeight.coerceAtLeast(1)
+        val size = 216
+        val viewport = Math.round(size / (1f + 2f * AdaptiveIconDrawable.getExtraInsetFraction()))
+            .coerceAtLeast(1)
+        val inset = (size - viewport) / 2f
+        val scale = viewport.toFloat() / minOf(width, height)
+        val inner = Bitmap.createBitmap(viewport, viewport, Bitmap.Config.ARGB_8888)
+        val innerCanvas = Canvas(inner)
+        innerCanvas.translate((viewport - width * scale) / 2f, (viewport - height * scale) / 2f)
+        innerCanvas.scale(scale, scale)
+        drawable.setBounds(0, 0, width, height)
+        drawable.draw(innerCanvas)
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val shader = BitmapShader(inner, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        shader.setLocalMatrix(Matrix().apply { setTranslate(inset, inset) })
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { this.shader = shader }
+        Canvas(bitmap).drawRect(0f, 0f, size.toFloat(), size.toFloat(), paint)
+        inner.recycle()
+        return Icon.createWithAdaptiveBitmap(bitmap)
+    }
+
+    // ------------------------------------------------------------- actions
+
+    private fun receiveAction(
+        module: XposedModule,
+        receiver: BroadcastReceiver,
+        context: Context,
+        intent: Intent,
+    ) {
+        val talker = intent.getStringExtra("talker")
+        val revision = intent.getStringExtra(REVISION)
+        val tag = intent.getStringExtra("tag")
+        val id = intent.getIntExtra("id", 0)
+        if (talker.isNullOrBlank() || revision.isNullOrBlank() || !matchesActionRoute(intent, talker, tag, id, revision)) {
+            module.log(Log.WARN, TAG, "QQ notification action arrived without valid routing data", null)
+            return
+        }
+        if (intent.action == DISMISS) {
+            synchronized(stateLock) { history.remove(talker) }
+            intent.getParcelableExtra("original", PendingIntent::class.java)?.send()
+            return
+        }
+        if (!settings.enabled) return
+
+        val text = if (intent.action == REPLY) {
+            RemoteInput.getResultsFromIntent(intent)?.getCharSequence(KEY_TEXT)?.toString()
+                ?.takeIf(String::isNotBlank)
+                ?: run {
+                    trace(module, "reply_rejected", "reason=remote_input_missing")
+                    return
+                }
+        } else {
+            null
+        }
+
+        val chatType = intent.getIntExtra("chatType", 1)
+        val pending = receiver.goAsync()
+        val deadline = SystemClock.uptimeMillis() + 7_000
+        main.post {
+            performAction(module, context, tag, id, talker, chatType, text, revision, deadline, pending::finish)
+        }
+    }
+
+    private fun performAction(
+        module: XposedModule,
+        context: Context,
+        tag: String?,
+        id: Int,
+        talker: String,
+        chatType: Int,
+        text: String?,
+        revision: String,
+        deadline: Long,
+        finish: () -> Unit,
+    ) {
+        try {
+            if (!settings.enabled) return
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val done = if (text == null) markRead(talker, chatType) else sendText(talker, chatType, text)
+            if (!done && SystemClock.uptimeMillis() < deadline) {
+                main.postDelayed(
+                    { performAction(module, context, tag, id, talker, chatType, text, revision, deadline, finish) },
+                    250,
+                )
+                return
+            }
+            if (!done) {
+                trace(module, "action_failed", if (text == null) "read" else "reply")
+                return
+            }
+            val latest = current(manager, tag, id, revision) ?: return
+            if (text == null) {
+                manager.cancel(tag, id)
+                trace(module, "read_ok", "")
+                return
+            }
+            val prior = synchronized(stateLock) {
+                history[talker]?.takeIf { it.revision == revision }?.messages ?: messages(latest)
+            }
+            val next = appendReply(prior, text)
+            val builder = Notification.Builder.recoverBuilder(context, latest.clone()).apply {
+                setOnlyAlertOnce(true)
+                setAutoCancel(true)
+                setStyle(
+                    Notification.MessagingStyle(self).apply {
+                        setGroupConversation(latest.extras?.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION) ?: false)
+                        next.forEach(::addMessage)
+                    }
+                )
+                setRemoteInputHistory(null)
+            }
+            synchronized(stateLock) { history[talker] = History(revision, next) }
+            val refreshed = builder.build()
+            refreshed.extras.putString(REVISION, revision)
+            refreshed.extras.putString(CONVERSATION, conversationId(talker))
+            manager.notify(id, refreshed)
+            trace(module, "reply_refresh_posted", "")
+        } catch (error: Throwable) {
+            module.log(Log.WARN, TAG, "QQ notification action failed", error)
+        } finally {
+            runCatching { finish() }
+        }
+    }
+
+    private fun sendText(talker: String, chatType: Int, text: String): Boolean {
+        val helper = runCatching {
+            val type = Class.forName(SEND_HELPER, false, loader)
+            val route = Class.forName(ROUTE, false, loader)
+            route.getMethod("api", Class::class.java).invoke(null, type)
+        }.getOrNull() ?: return false
+        return runCatching {
+            helper.javaClass.getMethod(
+                "sendText",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+            ).invoke(helper, talker, chatType, text)
+            true
+        }.onFailure {
+            Log.w(TAG, "Could not send the QQ reply", it)
+        }.getOrDefault(false)
+    }
+
+    private fun markRead(talker: String, chatType: Int): Boolean {
+        // IChatsUtil is a QRouteApi, not an IRuntimeService, so it must come from QRoute.api().
+        val chats = runCatching {
+            val type = Class.forName(CHATS_UTIL, false, loader)
+            val route = Class.forName(ROUTE, false, loader)
+            route.getMethod("api", Class::class.java).invoke(null, type)
+        }.getOrNull() ?: return false
+        return runCatching {
+            chats.javaClass.getMethod(
+                "clearUnreadCount",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+            ).invoke(chats, talker, chatType, "")
+            true
+        }.onFailure {
+            Log.w(TAG, "Could not mark the QQ conversation as read", it)
+        }.getOrDefault(false)
+    }
+
+    // ------------------------------------------------------------- helpers
+
+    private fun active(manager: NotificationManager, tag: String?, id: Int): Notification? =
+        manager.activeNotifications.firstOrNull { it.tag == tag && it.id == id }?.notification
+
+    private fun current(manager: NotificationManager, tag: String?, id: Int, revision: String): Notification? =
+        active(manager, tag, id)?.takeIf { it.extras?.getString(REVISION) == revision }
+
+    private fun appendReply(previous: List<Notification.MessagingStyle.Message>, text: String) =
+        (
+            (if (settings.clearHistory) previous.filter { it.senderPerson?.key == self.key } else previous) +
+                Notification.MessagingStyle.Message(text, System.currentTimeMillis(), self)
+            ).takeLast(HISTORY_LIMIT)
+
+    private fun messages(notification: Notification): List<Notification.MessagingStyle.Message> =
+        notification.extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle::class.java)
+            .orEmpty().mapNotNull { item ->
+                val text = item.getCharSequence("text") ?: return@mapNotNull null
+                Notification.MessagingStyle.Message(
+                    text, item.getLong("time"), item.getParcelable("sender_person", Person::class.java),
+                ).apply { item.getBundle("extras")?.let(extras::putAll) }
+            }
+
+    private fun actionIntent(
+        context: Context,
+        action: String,
+        talker: String,
+        chatType: Int,
+        tag: String?,
+        id: Int,
+        revision: String,
+        original: PendingIntent? = null,
+    ): PendingIntent {
+        val isReply = action == REPLY
+        val intent = Intent(action)
+            .setComponent(ComponentName(PACKAGE, RECEIVER))
+            .setData(if (isReply) replyRoute(talker, tag, id) else revisionRoute(revision))
+            .putExtra("talker", talker)
+            .putExtra("chatType", chatType)
+            .putExtra("tag", tag)
+            .putExtra("id", id)
+            .putExtra(REVISION, revision)
+        if (original != null) intent.putExtra("original", original)
+        val flags = if (isReply) {
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        } else {
+            PendingIntent.FLAG_IMMUTABLE
+        }
+        return PendingIntent.getBroadcast(context, 0, intent, flags)
+    }
+
+    private fun matchesActionRoute(intent: Intent, talker: String, tag: String?, id: Int, revision: String): Boolean =
+        if (intent.action == REPLY) {
+            intent.data == replyRoute(talker, tag, id)
+        } else {
+            intent.data == revisionRoute(revision)
+        }
+
+    private fun revisionRoute(revision: String): Uri = Uri.parse("shadereply://notification/$revision")
+
+    private fun replyRoute(talker: String, tag: String?, id: Int): Uri {
+        val builder = Uri.Builder()
+            .scheme("shadereply")
+            .authority("reply")
+            .appendPath(conversationId(talker))
+            .appendPath(id.toString())
+        tag?.let { builder.appendPath(conversationId(it)) }
+        return builder.build()
+    }
+
+    private fun conversationId(talker: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(talker.toByteArray())
+        return "shadereply." + digest.take(16).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun trace(module: XposedModule, stage: String, detail: String) {
+        if (!NotificationDiagnostics.isEnabled()) return
+        NotificationDiagnostics.record(module, TAG, stage, "process=$process $detail")
+    }
+}
