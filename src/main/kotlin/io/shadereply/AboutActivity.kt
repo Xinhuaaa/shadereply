@@ -294,8 +294,14 @@ class AboutActivity : ComponentActivity() {
             summary = summary,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             enabled = !working && pending == null,
-            onClick = {
-                if (ready && !packageManager.canRequestPackageInstalls()) {
+            onClick = update@{
+                val needsPermission = try {
+                    ready && !packageManager.canRequestPackageInstalls()
+                } catch (_: RuntimeException) {
+                    feedback = "无法查询安装权限，请通过下方「查看发布页」手动安装"
+                    return@update
+                }
+                if (needsPermission) {
                     val permission = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
                     feedback = "允许 ShadeReply 安装应用后，返回此页点击「安装更新」"
                     runCatching { startActivity(permission) }

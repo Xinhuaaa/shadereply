@@ -66,6 +66,7 @@ internal object WeChatNotifications {
     private val currentTalker = ThreadLocal<Incoming>()
     private val currentPost = ThreadLocal<ConversationPost>()
     private val closingReply = ThreadLocal<Boolean>()
+    private val markingReplyRead = ThreadLocal<String>()
     private val history = LinkedHashMap<String, History>()
     private val pendingMedia = LinkedHashMap<String, ArrayDeque<PendingMedia>>()
     private val avatars = LinkedHashMap<String, Icon>()
@@ -187,8 +188,11 @@ internal object WeChatNotifications {
                     }
                     if (process == PACKAGE) reading?.let { read ->
                         module.hook(read.update).intercept { chain ->
+                            val talker = chain.getArg(0) as? String
                             val result = chain.proceed()
-                            if (result != false) synchronized(stateLock) { history.remove(chain.getArg(0)) }
+                            if (result != false && talker != null && talker != markingReplyRead.get()) {
+                                synchronized(stateLock) { history.remove(talker) }
+                            }
                             result
                         }
                     }
@@ -739,7 +743,8 @@ internal object WeChatNotifications {
         }
         if (intent.action == DISMISS) {
             synchronized(stateLock) {
-                if (history[talker]?.revision == revision) history.remove(talker)
+                val entry = history[talker]
+                if (entry?.revision == revision && !entry.retained) history.remove(talker)
             }
             runCatching { intent.getParcelableExtra("original", PendingIntent::class.java)?.send() }
             return
@@ -802,7 +807,7 @@ internal object WeChatNotifications {
                     ?: beforeSend?.let(::messages).orEmpty()
                 val messages = appendReply(prior, text, config)
                 if (!config.closeAfterReply && current(manager, tag, id, latestRevision) != null) {
-                    runCatching { reading?.mark(talker) }
+                    markAfterReply(talker)
                 }
                 val afterRead = active(manager, tag, id)
                 if (afterRead != null && afterRead.extras.getString(REVISION) != latestRevision) {
@@ -848,6 +853,16 @@ internal object WeChatNotifications {
         }
     }
 
+    private fun markAfterReply(talker: String) {
+        // Reading.mark invokes the same update method as opening a chat, synchronously.
+        markingReplyRead.set(talker)
+        try {
+            runCatching { reading?.mark(talker) }
+        } finally {
+            markingReplyRead.remove()
+        }
+    }
+
     private fun closeAfterAnimation(
         module: XposedModule, context: Context, manager: NotificationManager, tag: String?, id: Int,
         talker: String, revision: String,
@@ -864,7 +879,7 @@ internal object WeChatNotifications {
                 main.removeCallbacks(this)
                 runCatching {
                     if (current(manager, tag, id, revision) == null) return
-                    runCatching { reading?.mark(talker) }
+                    markAfterReply(talker)
                     if (current(manager, tag, id, revision) == null) return
                     closingReply.set(true)
                     try {
