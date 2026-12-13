@@ -7,21 +7,11 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -49,10 +39,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -60,7 +48,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.suqi8.coui.kmp.basic.Card
 import io.github.suqi8.coui.kmp.basic.HorizontalDivider
@@ -89,10 +76,10 @@ class AboutActivity : ComponentActivity() {
         if (!allowed && automaticChecks) startActivity(AutoUpdateCheckService.notificationSettings(this))
     }
 
-    private sealed class Destination(val depth: Int) {
-        data object Overview : Destination(0)
-        data object LicenseList : Destination(1)
-        data class LicenseText(val file: String) : Destination(2)
+    private sealed class Destination {
+        data object Overview : Destination()
+        data object LicenseList : Destination()
+        data class LicenseText(val file: String) : Destination()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,10 +138,12 @@ class AboutActivity : ComponentActivity() {
                 checking = false
             }
         }
-        val destination = if (showLicenses) {
-            license?.let { Destination.LicenseText(it) } ?: Destination.LicenseList
-        } else {
-            Destination.Overview
+        val stack = buildList {
+            add(Destination.Overview)
+            if (showLicenses) {
+                add(Destination.LicenseList)
+                license?.let { add(Destination.LicenseText(it)) }
+            }
         }
         val goBack = {
             when {
@@ -163,27 +152,9 @@ class AboutActivity : ComponentActivity() {
                 else -> finish()
             }
         }
-        BackHandler(showLicenses, onBack = goBack)
         val aboutScroll = rememberScrollState()
         val licenseListScroll = rememberScrollState()
-        val forwardDirection = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
-        AnimatedContent(
-            targetState = destination,
-            modifier = Modifier.fillMaxSize().clipToBounds().background(COUITheme.colorScheme.surface),
-            transitionSpec = {
-                val forward = targetState.depth > initialState.depth
-                val direction = if (forward) forwardDirection else -forwardDirection
-                val easing = CubicBezierEasing(0.22f, 0.68f, 0.23f, 1f)
-                val enter = slideInHorizontally(tween(300, easing = easing)) {
-                    direction * it / if (forward) 3 else 8
-                } + fadeIn(tween(260, easing = easing))
-                val exit = slideOutHorizontally(tween(300, easing = easing)) {
-                    -direction * it / if (forward) 8 else 3
-                } + fadeOut(tween(220, easing = easing))
-                (enter togetherWith exit).apply { targetContentZIndex = if (forward) 1f else -1f }
-            },
-            label = "About navigation",
-        ) { page ->
+        SettingsPages(stack, goBack) { page ->
             when (page) {
                 Destination.Overview -> AboutOverview(installedVersion, checking, status, available, installer,
                     aboutScroll, onCheck = {
@@ -323,8 +294,14 @@ class AboutActivity : ComponentActivity() {
             summary = summary,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             enabled = !working && pending == null,
-            onClick = {
-                if (ready && !packageManager.canRequestPackageInstalls()) {
+            onClick = update@{
+                val needsPermission = try {
+                    ready && !packageManager.canRequestPackageInstalls()
+                } catch (_: RuntimeException) {
+                    feedback = "无法查询安装权限，请通过下方「查看发布页」手动安装"
+                    return@update
+                }
+                if (needsPermission) {
                     val permission = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
                     feedback = "允许 ShadeReply 安装应用后，返回此页点击「安装更新」"
                     runCatching { startActivity(permission) }
@@ -401,26 +378,26 @@ class AboutActivity : ComponentActivity() {
         }
     }
 
-    @Composable
-    private fun BackButton(onBack: () -> Unit) {
-        val color = COUITheme.colorScheme.onSurface
-        Box(
-            Modifier.size(48.dp).clip(RoundedCornerShape(24.dp)).clickable(role = Role.Button, onClick = onBack)
-                .semantics { contentDescription = "返回" },
-            contentAlignment = Alignment.Center,
-        ) {
-            Canvas(Modifier.size(22.dp)) {
-                val stroke = 2.dp.toPx()
-                val tip = Offset(size.width * .28f, size.height * .5f)
-                drawLine(start = tip, color = color, end = Offset(size.width * .62f, size.height * .16f),
-                    strokeWidth = stroke, cap = StrokeCap.Round)
-                drawLine(color, tip, Offset(size.width * .62f, size.height * .84f), stroke, StrokeCap.Round)
-            }
-        }
-    }
-
     private fun openLink(url: String) {
         runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
             .onFailure { Toast.makeText(this, "找不到可打开链接的应用", Toast.LENGTH_SHORT).show() }
+    }
+}
+
+@Composable
+internal fun BackButton(onBack: () -> Unit) {
+    val color = COUITheme.colorScheme.onSurface
+    Box(
+        Modifier.size(48.dp).clip(RoundedCornerShape(24.dp)).clickable(role = Role.Button, onClick = onBack)
+            .semantics { contentDescription = "返回" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(22.dp)) {
+            val stroke = 2.dp.toPx()
+            val tip = Offset(size.width * .28f, size.height * .5f)
+            drawLine(start = tip, color = color, end = Offset(size.width * .62f, size.height * .16f),
+                strokeWidth = stroke, cap = StrokeCap.Round)
+            drawLine(color, tip, Offset(size.width * .62f, size.height * .84f), stroke, StrokeCap.Round)
+        }
     }
 }

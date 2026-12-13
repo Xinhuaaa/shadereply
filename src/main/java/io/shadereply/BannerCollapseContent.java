@@ -5,7 +5,7 @@ import android.view.View;
 
 final class BannerCollapseContent {
     private final View card;
-    private final Layer editor, history, actions;
+    private final Layer editor, actions;
     private final Rect replyButton;
     private final BannerReplyMotion replyMotion;
     private final float density;
@@ -15,7 +15,8 @@ final class BannerCollapseContent {
             BannerReplyMotion replyMotion) {
         this.card = card;
         this.editor = layer(card, editor);
-        this.history = layer(card, history);
+        // The template transition already moves the sender and clips the message by card height.
+        if (history != null) ReplyReveal.cancel(history);
         this.actions = layer(card, actions);
         this.replyButton = button == null ? null : button.bounds();
         this.replyMotion = replyMotion;
@@ -25,10 +26,6 @@ final class BannerCollapseContent {
     void render(float progress, int height) {
         card.getLocationInWindow(position);
         int bottom = position[1] + height;
-        if (history != null) {
-            float fade = phase(progress, 0.12f, 0.78f);
-            history.apply(1f - fade, -9f * density * fade);
-        }
         if (replyMotion != null) {
             replyMotion.render(1f - progress, height);
         } else if (editor != null) {
@@ -48,7 +45,6 @@ final class BannerCollapseContent {
 
     void reset() {
         if (replyMotion != null) replyMotion.resetTransforms();
-        if (history != null) history.reset();
         if (editor != null) editor.reset();
         if (actions != null) actions.reset();
     }

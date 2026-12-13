@@ -7,12 +7,15 @@ import android.animation.ValueAnimator;
 import android.app.Notification;
 import android.app.Person;
 import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
+import android.graphics.Outline;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
@@ -27,10 +30,14 @@ import android.text.style.CharacterStyle;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.ViewParent;
 import android.view.animation.PathInterpolator;
+import android.widget.ImageView;
 import android.widget.TextView;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.WeakHashMap;
 
 final class BannerTemplateTransition extends Drawable implements View.OnAttachStateChangeListener {
@@ -41,6 +48,10 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
     private static final int MESSAGING_CONTENT = NotificationResources.id("notification_messaging");
     private static final int MESSAGE_LINE = NotificationResources.id("message_text");
     private static final int MESSAGE_NAME = NotificationResources.id("message_name");
+    private static final int MESSAGE_ICON = NotificationResources.id("message_icon");
+    private static final int GROUP_MESSAGE_CONTAINER = NotificationResources.id("group_message_container");
+    private static final int CONVERSATION_ICON = NotificationResources.id("conversation_icon");
+    private static final int LEFT_ICON = NotificationResources.id("left_icon");
     private static final int MAX_SNAPSHOT_PIXELS = 420_000;
     private static final ArgbEvaluator COLORS = new ArgbEvaluator();
     private static final WeakHashMap<View, BannerTemplateTransition> active = new WeakHashMap<>();
@@ -50,6 +61,9 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
     private final float density;
     private final Track title, message, groupSender;
     private final Snapshot compactApp, expandedApp, reply;
+    private final SenderAvatar messageAvatar;
+    private final List<AvatarOutline> avatarOutlines = new ArrayList<>();
+    private final List<BannerCollapseContent.Layer> fadingHistory = new ArrayList<>();
     private final Alpha liveActions;
     private final ActionStrip actionStrip;
     private final Rect movingReply;
@@ -71,6 +85,7 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         BannerTemplateTransition transition = new BannerTemplateTransition(card, compact, expanded,
                 replyButton, replyBounds, notification, compactHeight, expandedHeight, actions, actionStrip, replyMoves);
         return transition.title == null && transition.message == null && transition.reply == null
+                && transition.groupSender == null && transition.messageAvatar == null && transition.fadingHistory.isEmpty()
                 && actionStrip == null && !replyMoves ? null : transition;
     }
 
@@ -94,13 +109,16 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         CharSequence heading = first(text(compactTitle), text(expandedTitle), conversation);
         title = track(heading, compactTitle, expandedTitle, compactHeight, expandedHeight, true);
 
-        TextView summary = textView(compact, MESSAGE_TEXT);
+        View compactMessages = compact.findViewById(MESSAGING_CONTENT);
+        TextView summary = findText(compactMessages, null, true);
+        if (summary == null) summary = textView(compact, MESSAGE_TEXT);
         if (summary == null && !TextUtils.isEmpty(body)) summary = findText(compact, body, false);
         if (summary == null) summary = textView(compact, CONVERSATION_TEXT);
         if (summary == compactTitle) summary = null;
         View expandedMessages = expanded.findViewById(MESSAGING_CONTENT);
-        TextView latestLine = TextUtils.isEmpty(body) ? null : findText(expandedMessages, body, true);
-        if (latestLine == null && TextUtils.isEmpty(body)) latestLine = findText(expandedMessages, null, true);
+        // Use the last rendered row even when SystemUI has formatted or shortened its text.
+        TextView latestRow = findText(expandedMessages, null, true);
+        TextView latestLine = latestRow;
         if (latestLine == null) {
             TextView paragraph = textView(expanded, MESSAGE_TEXT);
             if (TextUtils.equals(text(paragraph), body) || TextUtils.equals(text(paragraph), text(summary)))
@@ -110,23 +128,49 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         String name = sender == null ? "" : senderName(sender.getName());
         TextView expandedSender = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION) && !name.isEmpty()
                 ? findGroupSender(expandedMessages, latestLine, name) : null;
-        Anchor compactSummary = anchor(summary, compactHeight);
         Anchor expandedNameAnchor = anchor(expandedSender, expandedHeight);
-        int separator = senderPrefixEnd(text(summary), name);
-        Anchor compactBody = bodyAnchor(summary, compactSummary, separator);
-        if (expandedNameAnchor != null && compactBody != null && expandedSender != expandedTitle) {
+        if (expandedNameAnchor != null && expandedSender != expandedTitle && !TextUtils.isEmpty(latestText)) {
+            TextView compactSender = findGroupSender(compactMessages, summary, name);
+            if (compactSender == null) compactSender = findGroupSenderByText(compact, name);
+            Anchor senderCompact = anchor(compactSender, compactHeight);
+            Anchor messageCompact = anchor(summary, compactHeight);
             CharSequence summaryText = text(summary);
-            char colon = summaryText.charAt(name.length());
-            groupSender = new Track(name, name, compactSummary, expandedNameAnchor,
-                    null, expandedSender, colon, senderColon(text(expandedSender), name));
-            CharSequence compactText = summaryText.subSequence(separator, summaryText.length());
+            int prefixEnd = senderPrefixEnd(summaryText, name);
+            char colon = prefixEnd > 0 ? summaryText.charAt(prefixStart(summaryText) + name.length())
+                    : senderColon(text(compactSender), name);
+            if (colon == 0) colon = ':';
+
+            // ColorOS can use either a single formatted summary or two adjacent labels.
+            if (senderCompact == null || title != null && senderCompact.baseline <= title.compact.baseline) {
+                senderCompact = messageCompact;
+                if (senderCompact == null || title != null && senderCompact.baseline <= title.compact.baseline) {
+                    float baseline = title == null ? 44f : (title.compact.baseline + title.compact.size * 1.35f) / density;
+                    senderCompact = fallback(title == null ? expandedNameAnchor : title.compact,
+                            compactHeight, baseline, 14f, false);
+                }
+            }
+            if (messageCompact == null || messageCompact.left <= senderCompact.left
+                    || prefixEnd > 0 || Math.abs(messageCompact.baseline - senderCompact.baseline) > senderCompact.size) {
+                messageCompact = messageAnchor(senderCompact, expandedSender, name, colon, summary, prefixEnd);
+                senderCompact = new Anchor(senderCompact.left, senderCompact.baseline,
+                        messageCompact.left - senderCompact.left, senderCompact.size, senderCompact.color);
+            }
+            groupSender = new Track(name, name, senderCompact, expandedNameAnchor,
+                    compactSender, expandedSender, colon, (char) 0);
             Anchor expandedBody = anchor(latestLine, expandedHeight);
-            if (expandedBody == null) expandedBody = fallback(compactBody, expandedHeight, 74f, 14f, false);
-            message = new Track(latestText, compactText, compactBody, expandedBody, summary, latestLine, (char) 0, (char) 0);
+            if (expandedBody == null) expandedBody = fallback(messageCompact, expandedHeight, 74f, 14f, false);
+            CharSequence compactText = prefixEnd > 0 ? summaryText.subSequence(prefixEnd, summaryText.length()) : latestText;
+            message = new Track(latestText, compactText, messageCompact, expandedBody, summary, latestLine,
+                    (char) 0, (char) 0);
         } else {
             groupSender = null;
             message = track(latestText, summary, latestLine, compactHeight, expandedHeight, false);
         }
+
+        collectAvatars(compact);
+        if (compact != expanded) collectAvatars(expanded);
+        messageAvatar = captureMessageAvatar(expandedMessages, latestRow);
+        if (messages != null && messages.length > 1) collectOlderHistory(expandedMessages, latestRow);
 
         TextView compactName = textView(compact, APP_NAME), expandedName = textView(expanded, APP_NAME);
         compactApp = compactName == compactTitle ? null : snapshot(compactName);
@@ -151,6 +195,9 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         if (title != null) title.hide();
         if (groupSender != null) groupSender.hide();
         if (message != null) message.hide();
+        renderHistory(this.progress);
+        for (AvatarOutline outline : avatarOutlines) outline.apply();
+        if (messageAvatar != null) messageAvatar.render(this.progress);
         hide(compactApp);
         hide(expandedApp);
         hide(reply);
@@ -195,6 +242,9 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         restore(compactApp);
         restore(expandedApp);
         restore(reply);
+        if (messageAvatar != null) messageAvatar.restore();
+        for (AvatarOutline outline : avatarOutlines) outline.restore();
+        for (BannerCollapseContent.Layer item : fadingHistory) item.reset();
         if (liveActions != null) liveActions.restore();
     }
 
@@ -215,7 +265,19 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
                 expandedApp.bounds.top + 10f * density * (1f - arrive), arrive);
         if (title != null) title.draw(canvas, progress);
         if (groupSender != null) groupSender.draw(canvas, progress);
-        if (message != null) message.draw(canvas, progress);
+        if (message != null) {
+            // Keep the text beside the name until the baselines have separated.
+            float horizontal = progress;
+            if (groupSender != null) {
+                float gap = message.expanded.baseline - groupSender.expanded.baseline;
+                float clearance = Math.max(message.expanded.size, groupSender.expanded.size);
+                float start = Math.min(0.75f, clearance / Math.max(1f, gap));
+                horizontal = smooth((progress - start) / (1f - start));
+            }
+            // Keep the latest line independent of template cross-fades and the sender's colon.
+            message.draw(canvas, progress, horizontal, message.expanded.color);
+        }
+        if (messageAvatar != null) messageAvatar.draw(canvas, progress);
         if (actionStrip != null) {
             float opacity = movingReply == null ? 1f - smooth((progress - 0.08f) / 0.37f)
                     : 1f - smooth((progress - 0.12f) / 0.58f);
@@ -229,6 +291,108 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
             drawSnapshot(canvas, reply, reply.bounds.top + 4f * density * (1f - visible), visible);
         }
         canvas.restoreToCount(saved);
+    }
+
+    private SenderAvatar captureMessageAvatar(View messages, TextView latest) {
+        if (messages == null || latest == null) return null;
+        for (View row = latest; row != messages && row.getParent() instanceof View parent; row = parent) {
+            if (!(row.findViewById(MESSAGE_ICON) instanceof ImageView avatar)
+                    || avatar.getVisibility() == View.GONE || avatar.getDrawable() == null) continue;
+            Rect frame = bounds(avatar);
+            if (frame == null || frame.isEmpty()) return null;
+            Track reference = groupSender != null ? groupSender : message;
+            float travel = reference == null ? 0f : reference.expanded.baseline - reference.compact.baseline;
+            return new SenderAvatar(avatar, frame, Math.max(12f * density, travel));
+        }
+        return null;
+    }
+
+    private void collectAvatars(View view) {
+        int id = view.getId();
+        if (view instanceof ImageView image && id != 0
+                && (id == MESSAGE_ICON || id == CONVERSATION_ICON || id == LEFT_ICON)) {
+            avatarOutlines.add(new AvatarOutline(image, image.getOutlineProvider(), image.getClipToOutline()));
+        } else if (view instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) collectAvatars(group.getChildAt(i));
+        }
+    }
+
+    private record AvatarOutline(ImageView view, ViewOutlineProvider original, boolean clipped) {
+        private static final ViewOutlineProvider CIRCLE = new ViewOutlineProvider() {
+            @Override public void getOutline(View view, Outline outline) {
+                int size = Math.min(view.getWidth(), view.getHeight());
+                int x = (view.getWidth() - size) / 2;
+                int y = (view.getHeight() - size) / 2;
+                outline.setOval(x, y, x + size, y + size);
+            }
+        };
+
+        void apply() {
+            if (view.getOutlineProvider() != CIRCLE) view.setOutlineProvider(CIRCLE);
+            if (!view.getClipToOutline()) view.setClipToOutline(true);
+        }
+
+        void restore() {
+            if (view.getOutlineProvider() != CIRCLE) return;
+            view.setOutlineProvider(original);
+            view.setClipToOutline(clipped);
+        }
+    }
+
+    private static final class SenderAvatar {
+        private final Rect frame;
+        private final float travel;
+        private final Paint circle = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final BannerCollapseContent.Layer source;
+
+        SenderAvatar(ImageView view, Rect frame, float travel) {
+            this.frame = frame;
+            this.travel = travel;
+            source = new BannerCollapseContent.Layer(view);
+            Bitmap bitmap = captureBitmap(view, frame);
+            if (bitmap != null) {
+                circle.setShader(new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+            }
+        }
+
+        void render(float progress) {
+            source.reset();
+            // Hardware-only drawables can reject software capture. Move the clipped view in that case.
+            if (circle.getShader() == null) source.apply(progress, -travel * (1f - progress));
+            else source.apply(0f, 0f);
+        }
+
+        void draw(Canvas canvas, float progress) {
+            if (circle.getShader() == null || progress <= 0f) return;
+            circle.setAlpha(Math.round(255f * progress));
+            int saved = canvas.save();
+            canvas.translate(frame.left, frame.top - travel * (1f - progress));
+            canvas.drawCircle(frame.width() * 0.5f, frame.height() * 0.5f,
+                    Math.min(frame.width(), frame.height()) * 0.5f, circle);
+            canvas.restoreToCount(saved);
+        }
+
+        void restore() { source.reset(); }
+    }
+
+    private void collectOlderHistory(View messages, TextView latest) {
+        if (messages == null || latest == null) return;
+        for (View node = latest; node != messages && node.getParent() instanceof ViewGroup parent; node = parent) {
+            if (parent != messages && parent.getId() != GROUP_MESSAGE_CONTAINER) continue;
+            int index = parent.indexOfChild(node);
+            for (int i = 0; i < index; i++) {
+                View child = parent.getChildAt(i);
+                if (child.getVisibility() != View.GONE) fadingHistory.add(new BannerCollapseContent.Layer(child));
+            }
+        }
+    }
+
+    private void renderHistory(float progress) {
+        float fade = smooth((1f - progress) / 0.4f);
+        for (BannerCollapseContent.Layer item : fadingHistory) {
+            item.reset();
+            item.apply(1f - fade, -8f * density * fade);
+        }
     }
 
     private Track track(CharSequence value, TextView compact, TextView expanded, int compactHeight,
@@ -265,35 +429,48 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         return new Anchor(left, baseline, width, view.getTextSize(), view.getCurrentTextColor());
     }
 
-    private Anchor bodyAnchor(TextView summary, Anchor anchor, int start) {
-        if (anchor == null || start <= 0) return null;
-        Layout layout = summary.getLayout();
-        if (layout == null || start >= layout.getLineEnd(0)) return null;
-        float offset = layout.getPrimaryHorizontal(start) - layout.getPrimaryHorizontal(0);
-        return offset > 0 && offset < anchor.width
-                ? new Anchor(anchor.left + offset, anchor.baseline, anchor.width - offset, anchor.size, anchor.color)
-                : null;
+    private static int prefixStart(CharSequence summary) {
+        int index = 0;
+        while (index < summary.length() && Character.getType(summary.charAt(index)) == Character.FORMAT) index++;
+        return index;
     }
 
     private static int senderPrefixEnd(CharSequence summary, String name) {
-        if (summary == null || name.isEmpty() || summary.length() <= name.length()
-                || !TextUtils.regionMatches(summary, 0, name, 0, name.length())) return -1;
-        int end = name.length();
+        if (summary == null || name.isEmpty()) return -1;
+        int start = prefixStart(summary);
+        int end = start + name.length();
+        if (summary.length() <= end || !TextUtils.regionMatches(summary, start, name, 0, name.length())) return -1;
         char separator = summary.charAt(end);
         if (separator != ':' && separator != '：') return -1;
-        while (++end < summary.length() && Character.isWhitespace(summary.charAt(end))) {}
+        while (++end < summary.length() && (Character.isSpaceChar(summary.charAt(end))
+                || Character.isWhitespace(summary.charAt(end)) || Character.getType(summary.charAt(end)) == Character.FORMAT)) {}
         return end < summary.length() ? end : -1;
     }
 
     private static TextView findGroupSender(View messages, TextView latestLine, String name) {
         if (messages == null) return null;
-        for (View node = latestLine; node != null && node != messages;
-                node = node.getParent() instanceof View parent ? parent : null) {
-            TextView label = textView(node, MESSAGE_NAME);
-            if (label != null && name.equals(senderName(text(label)))) return label;
+        if (latestLine != null) {
+            for (View node = latestLine; node != null && node != messages;
+                    node = node.getParent() instanceof View parent ? parent : null) {
+                TextView label = textView(node, MESSAGE_NAME);
+                if (label != null && name.equals(senderName(text(label)))) return label;
+            }
         }
-        TextView label = findHeading(messages, name);
+        TextView label = findGroupSenderByText(messages, name);
         return label != null && label.getId() == MESSAGE_NAME ? label : null;
+    }
+
+    private static TextView findGroupSenderByText(View node, String name) {
+        if (node.getVisibility() == View.GONE) return null;
+        if (node instanceof TextView label && label.getId() == MESSAGE_NAME
+                && name.equals(senderName(text(label)))) return label;
+        if (node instanceof ViewGroup group) {
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                TextView result = findGroupSenderByText(group.getChildAt(i), name);
+                if (result != null) return result;
+            }
+        }
+        return null;
     }
 
     private Anchor fallback(Anchor other, int height, float baseline, float size, boolean heading) {
@@ -306,6 +483,21 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         float baselinePx = Math.min(height - 3f * density, baseline * density);
         return new Anchor(x, Math.max(1f, baselinePx), Math.max(1f, card.getWidth() - x - 14f * density),
                 TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, size, card.getResources().getDisplayMetrics()), tint);
+    }
+
+    private Anchor messageAnchor(Anchor sender, TextView label, String name, char colon, TextView summary, int prefixEnd) {
+        TextPaint paint = new TextPaint(label.getPaint());
+        paint.setTextSize(sender.size);
+        float offset = paint.measureText(name + colon + " ");
+        Layout layout = summary == null ? null : summary.getLayout();
+        if (prefixEnd > 0 && layout != null && layout.getLineCount() > 0 && prefixEnd < layout.getLineEnd(0)) {
+            float measured = layout.getPrimaryHorizontal(prefixEnd) - layout.getPrimaryHorizontal(0);
+            if (measured > 0f) offset = measured;
+        }
+        float width = Math.max(sender.width, card.getWidth() - sender.left - 16f * density);
+        if (prefixEnd > 0) width = sender.width;
+        offset = Math.min(offset, width * 0.65f);
+        return new Anchor(sender.left + offset, sender.baseline, width - offset, sender.size, sender.color);
     }
 
     private Rect bounds(View view) {
@@ -481,12 +673,15 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         }
 
         void draw(Canvas canvas, float progress) {
-            float x = lerp(compact.left, expanded.left, progress);
+            draw(canvas, progress, progress, (int) COLORS.evaluate(progress, compact.color, expanded.color));
+        }
+
+        void draw(Canvas canvas, float progress, float horizontal, int color) {
+            float x = lerp(compact.left, expanded.left, horizontal);
             float baseline = lerp(compact.baseline, expanded.baseline, progress);
             float scale = Math.max(0.01f, lerp(compact.size, expanded.size, progress) / baseSize);
-            int width = Math.max(1, Math.round(lerp(compact.width, expanded.width, progress) / scale));
-            float extent = smooth((progress - 0.12f) / 0.81f);
-            int lines = extent == 0f ? 1 : expandedLines;
+            int width = Math.max(1, Math.round(lerp(compact.width, expanded.width, horizontal) / scale));
+            int lines = progress == 0f ? 1 : expandedLines;
             CharSequence displayed = progress == 0f ? compactValue : value;
             if (layout == null || width != layoutWidth || lines != layoutLines || displayed != layoutValue) {
                 layout = StaticLayout.Builder.obtain(displayed, 0, displayed.length(), paint, width)
@@ -499,14 +694,14 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
                 layoutLines = lines;
                 layoutValue = displayed;
             }
-            paint.setColor((int) COLORS.evaluate(progress, compact.color, expanded.color));
-            if (colon != null) colon.opacity = lerp(colon.compact, colon.expanded, progress);
+            paint.setColor(color);
+            if (colon != null) colon.opacity = lerp(colon.compact, colon.expanded, smooth(progress / 0.32f));
             int saved = canvas.save();
             canvas.translate(x, baseline);
             canvas.scale(scale, scale);
             canvas.translate(0, -layout.getLineBaseline(0));
             int firstBottom = layout.getLineBottom(0);
-            canvas.clipRect(0, 0, width, lerp(firstBottom, layout.getHeight(), extent));
+            canvas.clipRect(0, 0, width, lerp(firstBottom, layout.getHeight(), progress));
             layout.draw(canvas);
             canvas.restoreToCount(saved);
         }

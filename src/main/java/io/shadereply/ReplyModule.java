@@ -7,14 +7,20 @@ import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.PendingIntent;
 import android.app.RemoteInput;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.database.ContentObserver;
 import android.graphics.Rect;
 import android.media.AudioManager;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.os.VibrationAttributes;
 import android.os.VibrationEffect;
@@ -35,9 +41,12 @@ import io.github.libxposed.api.XposedModule;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -72,6 +81,16 @@ public final class ReplyModule extends XposedModule {
     private boolean replayingOpenReplyDown;
     private NotificationGesture shadeGesture;
     private WeakReference<View> shadeReplyRow = new WeakReference<>(null);
+    private WeakReference<View> replyRow = new WeakReference<>(null);
+    private volatile ReplyTarget rowTarget, fullScreenTarget;
+    private SharedPreferences replySettings;
+    private Object notificationCollection;
+    private Method allNotifications;
+    private final ThreadLocal<Intent> dispatchingReply = new ThreadLocal<>();
+    private Method entryRow, resetSentEditor, canDismissRow, dismissRow, setRemoteInputActive;
+    private Method entryAdapter, registerDismissal;
+    private ColorOsBannerExit bannerExit;
+    private FullScreenReply fullScreenReply;
     private String shadeReplyKey;
     private Class<?> rowType;
     private Method getEntry, getSbn, getLayout, getChild, getEditor, getHeadsUpChild,
@@ -387,6 +406,7 @@ public final class ReplyModule extends XposedModule {
         hook(dispatchTouch).intercept(chain -> handleShadeTouch(chain, childAtTouch));
         hook(activate).intercept(this::switchShadeReply);
         installReplyActionProtection(loader, entry);
+        guarded(() -> installReplyDelivery(loader, entry, editor));
         installOpenReplyPulls(loader, childAtTouch);
         try {
             NotificationMedia.install(this, loader);
@@ -405,6 +425,8 @@ public final class ReplyModule extends XposedModule {
             expandedWhenPinned = field(rowType, "mExpandedWhenPinned");
             getHeadsUpHeight = method(rowType, "getHeadsUpHeight");
             rowHeadsUpManager = field(rowType, "mHeadsUpManager");
+            guarded(() -> setRemoteInputActive = method(rowHeadsUpManager.getType(), "setRemoteInputActive",
+                    entry, boolean.class));
             removeHeadsUp = method(rowHeadsUpManager.getType(), "removeNotification",
                     String.class, boolean.class, String.class);
             guarded(() -> removeHeadsUpWithoutAnimation = method(rowHeadsUpManager.getType(), "removeNotification",
@@ -455,7 +477,7 @@ public final class ReplyModule extends XposedModule {
         installBanner(loader, SYSTEM_UI + ".statusbar.notification.headsup.HeadsUpTouchHelper");
         installBanner(loader, OPLUS_HEADS_UP_TOUCH);
         try {
-            new FullScreenReply(loader, entry);
+            fullScreenReply = new FullScreenReply(loader, entry);
             log(Log.INFO, TAG, "ColorOS fullscreen banner hooks installed", null);
         } catch (ReflectiveOperationException | RuntimeException error) {
             log(Log.WARN, TAG, "Fullscreen banner hooks unavailable", error);
@@ -913,14 +935,7 @@ public final class ReplyModule extends XposedModule {
         BannerSwipeUp swipe = newBannerSwipe(row, row, editor, history, actions, replyButton, height, compact, expanded, heightControl, current,
                 () -> headsUpTimeout == null ? () -> {} : headsUpTimeout.pause(manager, key), () -> {
             ++requestId;
-            // An arriving message can replace the layout or move the editor into its compact template.
-            Object layout = getLayout.invoke(row);
-            if (layout != null) {
-                View expandedInput = (View) getEditor.invoke(layout);
-                View compactInput = (View) headsUpEditor.get(layout);
-                closeBannerEditor(expandedInput);
-                if (compactInput != expandedInput) closeBannerEditor(compactInput);
-            }
+            closeRowEditors(row);
             expandedWhenPinned.setBoolean(row, false);
             compactSwipeKeys.put(row, key);
         }, finished -> {
@@ -1099,13 +1114,21 @@ public final class ReplyModule extends XposedModule {
         }
 
         private void render(float up) {
-            distance = up;
             if (collapseDistance == 0f) {
+                distance = up;
                 renderTranslation(up);
                 return;
             }
-            float collapsed = up / collapseDistance;
-            float progress = collapsed * collapsed * (3f - 2f * collapsed);
+            renderCollapse(up, collapseProgress(up));
+        }
+
+        private float collapseProgress(float up) {
+            float fraction = up / collapseDistance;
+            return fraction * fraction * (3f - 2f * fraction);
+        }
+
+        private void renderCollapse(float up, float progress) {
+            distance = up;
             int height = Math.round(expanded + (compact - expanded) * progress);
             if (collapseContent != null) collapseContent.reset();
             if (height != renderedHeight) {
@@ -1153,12 +1176,31 @@ public final class ReplyModule extends XposedModule {
                 complete(target, close, dismissCard);
                 return;
             }
-            settle = ValueAnimator.ofFloat(distance, target);
-            settle.setDuration(dismissCard ? 180 : 220);
-            settle.setInterpolator(new PathInterpolator(0.20f, 0.68f, 0.24f, 1f));
+            float start = distance;
+            float from = collapseDistance > 0f ? collapseProgress(start) : 0f;
+            float to = close ? 1f : 0f;
+            float remaining = Math.abs(to - from);
+            if (collapseDistance > 0f && remaining * Math.max(expanded - compact, collapseDistance) < 1f) {
+                complete(target, close, dismissCard);
+                return;
+            }
+            settle = ValueAnimator.ofFloat(start, target);
+            if (collapseDistance > 0f) {
+                // Interpolate the visible fraction directly; easing the drag twice stalls the last frames.
+                settle.setDuration(45L + Math.round(135f * Math.sqrt(remaining)));
+                settle.setInterpolator(new PathInterpolator(0.22f, 0.32f, 0.58f, 1f));
+            } else {
+                settle.setDuration(dismissCard ? 180 : 220);
+                settle.setInterpolator(new PathInterpolator(0.20f, 0.68f, 0.24f, 1f));
+            }
             settle.addUpdateListener(animation -> {
-                if (current.getAsBoolean()) render((float) animation.getAnimatedValue());
-                else restore();
+                if (!current.getAsBoolean()) {
+                    restore();
+                    return;
+                }
+                float up = (float) animation.getAnimatedValue();
+                if (collapseDistance > 0f) renderCollapse(up, from + (to - from) * animation.getAnimatedFraction());
+                else render(up);
             });
             settle.addListener(new AnimatorListenerAdapter() {
                 @Override public void onAnimationEnd(Animator animation) {
@@ -1175,7 +1217,7 @@ public final class ReplyModule extends XposedModule {
                 restore();
                 return;
             }
-            render(target);
+            if (distance != target) render(target);
             if (finished) return;
             if (collapseContent != null) collapseContent.reset();
             if (close) {
@@ -1269,11 +1311,335 @@ public final class ReplyModule extends XposedModule {
         }
     }
 
+    private record ReplyTarget(WeakReference<Object> entry, String key, long postTime, String revision,
+                               PendingIntent pending, String resultKey) {
+        ReplyTarget(Object entry, StatusBarNotification shown, PendingIntent pending, RemoteInput input) {
+            this(new WeakReference<>(entry), shown.getKey(), shown.getPostTime(),
+                    NotificationDiagnostics.revision(shown.getNotification()), pending, input.getResultKey());
+        }
+
+        boolean matches(PendingIntent sender, Set<String> keys) {
+            return pending.equals(sender) && keys.contains(resultKey);
+        }
+
+        boolean stillCurrent(StatusBarNotification shown) {
+            return sameNotification(shown, key, postTime, revision);
+        }
+    }
+
+    private static boolean sameNotification(StatusBarNotification shown, String key, long postTime, String revision) {
+        if (shown == null || !key.equals(shown.getKey())) return false;
+        return revision == null ? postTime == shown.getPostTime()
+                : revision.equals(NotificationDiagnostics.revision(shown.getNotification()));
+    }
+
+    private ReplyTarget matchingReply(Object entry, PendingIntent pending, Set<String> keys)
+            throws ReflectiveOperationException {
+        if (entry == null || !(getSbn.invoke(entry) instanceof StatusBarNotification shown)) return null;
+        Notification.Action[] actions = shown.getNotification().actions;
+        if (actions == null) return null;
+        for (Notification.Action action : actions) {
+            if (action == null || !pending.equals(action.actionIntent) || action.getRemoteInputs() == null) continue;
+            for (RemoteInput input : action.getRemoteInputs()) {
+                if (input != null && keys.contains(input.getResultKey()))
+                    return new ReplyTarget(entry, shown, pending, input);
+            }
+        }
+        return null;
+    }
+
+    private ReplyTarget findDeliveredReply(PendingIntent pending, Set<String> keys, long sentAt)
+            throws ReflectiveOperationException {
+        // Preset replies can skip the editor entirely. Only accept an unambiguous notification action.
+        if (notificationCollection == null || !(allNotifications.invoke(notificationCollection)
+                instanceof Collection<?> entries)) return null;
+        ReplyTarget match = null;
+        for (Object entry : entries) {
+            ReplyTarget candidate = matchingReply(entry, pending, keys);
+            if (candidate == null) continue;
+            if (match != null || candidate.postTime > sentAt) return null;
+            match = candidate;
+        }
+        return match;
+    }
+
+    private void installReplyDelivery(ClassLoader loader, Class<?> entry, Class<?> editor) {
+        // Keep the existing preference so upgrades preserve the user's choice.
+        guarded(() -> replySettings = getRemotePreferences(WeChatConfig.GROUP));
+        guarded(() -> bannerExit = new ColorOsBannerExit(loader, entry));
+        guarded(() -> entryRow = method(entry, "getRow"));
+        guarded(() -> resetSentEditor = method(editor, "onNotificationUpdateOrReset"));
+        guarded(() -> canDismissRow = method(rowType, "canViewBeDismissed"));
+        guarded(() -> dismissRow = method(rowType, "performDismiss", boolean.class));
+        guarded(() -> {
+            entryAdapter = method(rowType, "getEntryAdapter");
+            registerDismissal = method(entryAdapter.getReturnType(), "registerFutureDismissal");
+        });
+        guarded(() -> {
+            Class<?> collection = loader.loadClass(SYSTEM_UI + ".statusbar.notification.collection.NotifCollection");
+            allNotifications = method(collection, "getAllNotifs");
+            for (var ctor : collection.getDeclaredConstructors()) {
+                hook(ctor).intercept(chain -> {
+                    Object result = chain.proceed();
+                    notificationCollection = chain.getThisObject();
+                    return result;
+                });
+            }
+        });
+        // A conversation can be rebound while typing. Refresh the activation snapshot at send time.
+        guarded(() -> {
+            Class<?> controller = loader.loadClass(SYSTEM_UI + ".statusbar.policy.RemoteInputViewControllerImpl");
+            Field currentEntry = field(controller, "entry");
+            Method submit = method(controller, "access$sendRemoteInput", controller, PendingIntent.class, Intent.class);
+            hook(submit).intercept(chain -> {
+                if (chain.getArg(1) instanceof PendingIntent pending && chain.getArg(2) instanceof Intent intent) {
+                    guarded(() -> {
+                        Bundle results = RemoteInput.getResultsFromIntent(intent);
+                        if (results != null)
+                            rowTarget = matchingReply(currentEntry.get(chain.getArg(0)), pending, results.keySet());
+                    });
+                }
+                return chain.proceed();
+            });
+        });
+        // ColorOS calls onRemoteInputSent before dispatch. Only a successful send returns here.
+        for (Method send : PendingIntent.class.getDeclaredMethods()) {
+            if (!send.getName().equals("send")) continue;
+            Class<?>[] types = send.getParameterTypes();
+            if (types.length < 3 || types[0] != Context.class || types[1] != int.class
+                    || types[2] != Intent.class) continue;
+            guarded(() -> hook(send).intercept(this::onReplyDispatch));
+        }
+    }
+
+    private Object onReplyDispatch(Chain chain) throws Throwable {
+        if (!(chain.getArg(2) instanceof Intent intent) || intent.getClipData() == null
+                || dispatchingReply.get() == intent) return chain.proceed();
+        PendingIntent pending = (PendingIntent) chain.getThisObject();
+        ReplyTarget row = rowTarget, banner = fullScreenTarget;
+        long sentAt = System.currentTimeMillis();
+        // The short PendingIntent.send overloads can delegate to the longer ones.
+        dispatchingReply.set(intent);
+        Object result;
+        try {
+            result = chain.proceed();
+        } finally {
+            dispatchingReply.remove();
+        }
+        guarded(() -> {
+            Bundle results = RemoteInput.getResultsFromIntent(intent);
+            if (results == null || results.isEmpty()) return;
+            Set<String> keys = Set.copyOf(results.keySet());
+            main.postAtFrontOfQueue(() -> guarded(() -> replyDelivered(pending, keys, sentAt, row, banner)));
+        });
+        return result;
+    }
+
+    private void replyDelivered(PendingIntent pending, Set<String> keys, long sentAt,
+                                ReplyTarget opened, ReplyTarget banner) throws ReflectiveOperationException {
+        if (replySettings == null || !WeChatConfig.Companion.read(replySettings).getCloseAfterReply()) return;
+        ReplyTarget target;
+        if (opened != null && opened.matches(pending, keys)) {
+            if (opened != rowTarget) return;
+            target = opened;
+            rowTarget = null;
+        } else if (banner != null && banner.matches(pending, keys)) {
+            if (banner != fullScreenTarget) return;
+            target = banner;
+            fullScreenTarget = null;
+        } else {
+            target = findDeliveredReply(pending, keys, sentAt);
+            if (target == null) return;
+        }
+        Object entry = target.entry.get();
+        if (entry == null) return;
+        StatusBarNotification shown = (StatusBarNotification) getSbn.invoke(entry);
+        if (!target.stillCurrent(shown)) return;
+        // A successful PendingIntent only queues WeChat's send. Wait for its confirmation below.
+        if (WeChatNotifications.PACKAGE.equals(shown.getPackageName()) && target.revision != null) return;
+        closeDeliveredReply(entry, shown, null);
+        NotificationDiagnostics.record(this, target.revision, "reply_delivered", "fullscreen=" + (target == banner));
+    }
+
+    private void closeDeliveredReply(Object entry, StatusBarNotification shown, ResultReceiver confirmation)
+            throws ReflectiveOperationException {
+        if (fullScreenReply != null)
+            guarded(() -> fullScreenReply.closeRepliedBanner(entry));
+        View row = entryRow == null ? null : (View) entryRow.invoke(entry);
+        if (row == null) row = replyRow.get();
+        if (row == null || getEntry.invoke(row) != entry) {
+            if (confirmation != null) confirmation.send(0, null);
+            return;
+        }
+        if (bannerExit != null && bannerExit.start(entry, row, shown, confirmation)) return;
+        try {
+            finishRepliedRow(row, shown, confirmation == null);
+        } finally {
+            if (confirmation != null) confirmation.send(0, null);
+        }
+    }
+
+    private void observeReplyClosed(Context context) {
+        context.registerReceiver(new BroadcastReceiver() {
+            @Override public void onReceive(Context source, Intent intent) {
+                if (!WeChatNotifications.REPLY_CLOSED.equals(intent.getAction())
+                        || !WeChatNotifications.PACKAGE.equals(getSentFromPackage())) return;
+                String revision = intent.getStringExtra(NotificationDiagnostics.REVISION);
+                if (revision == null || revision.isEmpty()) return;
+                int uid = getSentFromUid();
+                ResultReceiver confirmation = intent.getParcelableExtra(WeChatNotifications.EXIT_CALLBACK, ResultReceiver.class);
+                guarded(() -> closeRepliedRow(uid, revision, confirmation));
+                if (fullScreenReply != null) guarded(() -> fullScreenReply.closeRepliedBanner(uid, revision));
+            }
+        }, new IntentFilter(WeChatNotifications.REPLY_CLOSED), Context.RECEIVER_EXPORTED);
+    }
+
+    private static boolean matchesReply(StatusBarNotification shown, int uid, String revision) {
+        return shown != null && uid == shown.getUid() && WeChatNotifications.PACKAGE.equals(shown.getPackageName())
+                && revision.equals(NotificationDiagnostics.revision(shown.getNotification()));
+    }
+
+    private void closeRepliedRow(int uid, String revision, ResultReceiver confirmation) throws ReflectiveOperationException {
+        View row = replyRow.get();
+        Object entry = row == null ? null : getEntry.invoke(row);
+        if (entry != null && getSbn.invoke(entry) instanceof StatusBarNotification shown
+                && matchesReply(shown, uid, revision)) {
+            closeDeliveredReply(entry, shown, confirmation);
+            return;
+        }
+        if (notificationCollection != null && allNotifications.invoke(notificationCollection)
+                instanceof Collection<?> entries) {
+            for (Object candidate : entries) {
+                if (getSbn.invoke(candidate) instanceof StatusBarNotification shown && matchesReply(shown, uid, revision)) {
+                    closeDeliveredReply(candidate, shown, confirmation);
+                    return;
+                }
+            }
+        }
+        if (confirmation != null) confirmation.send(0, null);
+    }
+
+    // ColorOS hosts the pinned row in a separate window. Removing the entry first tears
+    // down that window before its spring gets a frame.
+    private final class ColorOsBannerExit {
+        private final Field current;
+        private final Method dismiss;
+        private final Class<?> callbackType;
+        private final Object unit;
+        private volatile Object binder;
+        private final Map<Object, Runnable> pending = new WeakHashMap<>();
+
+        ColorOsBannerExit(ClassLoader loader, Class<?> entry) throws ReflectiveOperationException {
+            Class<?> type = loader.loadClass("com.oplus.systemui.notification.headsup.nssl.OplusHeadsUpNotificationViewBinder");
+            current = field(type, "headsUpEntry");
+            callbackType = loader.loadClass("kotlin.jvm.functions.Function1");
+            unit = field(loader.loadClass("kotlin.Unit"), "INSTANCE").get(null);
+            dismiss = method(type, "dismiss", entry, boolean.class, String.class, callbackType);
+            for (var ctor : type.getDeclaredConstructors()) {
+                hook(ctor).intercept(chain -> {
+                    Object result = chain.proceed();
+                    binder = chain.getThisObject();
+                    return result;
+                });
+            }
+        }
+
+        boolean start(Object entry, View row, StatusBarNotification shown, ResultReceiver confirmation) {
+            Object owner = binder;
+            if (owner == null) return false;
+            String revision = NotificationDiagnostics.revision(shown.getNotification());
+            long started = SystemClock.uptimeMillis();
+            Runnable finish = new Runnable() {
+                @Override public void run() {
+                    if (!pending.remove(entry, this)) return;
+                    main.removeCallbacks(this);
+                    NotificationDiagnostics.record(ReplyModule.this, revision, "banner_exit_end",
+                            "elapsedMs=" + (SystemClock.uptimeMillis() - started));
+                    try {
+                        guarded(() -> {
+                            if (getEntry.invoke(row) != entry || !sameNotification((StatusBarNotification) getSbn.invoke(entry),
+                                    shown.getKey(), shown.getPostTime(), revision)) return;
+                            finishRepliedRow(row, shown, confirmation == null);
+                        });
+                    } finally {
+                        if (confirmation != null) confirmation.send(0, null);
+                    }
+                }
+            };
+            try {
+                if (current.get(owner) != entry) return false;
+                if (pending.containsKey(entry)) return true;
+                Object callback = Proxy.newProxyInstance(callbackType.getClassLoader(), new Class<?>[]{callbackType},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "invoke" -> {
+                                main.post(finish);
+                                yield unit;
+                            }
+                            case "equals" -> proxy == args[0];
+                            case "hashCode" -> System.identityHashCode(proxy);
+                            case "toString" -> "ShadeReply banner exit";
+                            default -> null;
+                        });
+                pending.put(entry, finish);
+                dismiss.invoke(owner, entry, true, "ShadeReply reply sent", callback);
+                // The animator may drop its listener when a new heads-up replaces this one.
+                main.postDelayed(finish, 1600);
+            } catch (ReflectiveOperationException | RuntimeException error) {
+                pending.remove(entry, finish);
+                NotificationDiagnostics.warn(ReplyModule.this, revision, "banner_exit_failed",
+                        "error=" + NotificationDiagnostics.errorType(error));
+                return false;
+            }
+            collapseReplyBackdrop(row);
+            return true;
+        }
+    }
+
+    private void finishRepliedRow(View row, StatusBarNotification shown, boolean dismiss)
+            throws ReflectiveOperationException {
+        if (row == replyRow.get()) replyRow.clear();
+        guarded(() -> closeRowEditors(row, true));
+        collapseReplyBackdrop(row);
+        compactSwipeKeys.remove(row);
+        if (rowHeadsUpManager != null && removeHeadsUp != null) guarded(() -> {
+            Object manager = rowHeadsUpManager.get(row);
+            if (manager == null) return;
+            if (setRemoteInputActive != null)
+                guarded(() -> setRemoteInputActive.invoke(manager, getEntry.invoke(row), false));
+            // The standard overload keeps SystemUI's heads-up exit animation enabled.
+            removeHeadsUp.invoke(manager, shown.getKey(), true, "ShadeReply reply sent");
+        });
+        boolean remove = dismiss && shown.isClearable()
+                && (shown.getNotification().flags & Notification.FLAG_GROUP_SUMMARY) == 0
+                && canDismissRow != null && (boolean) canDismissRow.invoke(row);
+        if (row == shadeReplyRow.get()) {
+            shadeReplyRow.clear();
+            shadeReplyKey = null;
+            if (!remove) guarded(() -> setUserExpanded.invoke(row, false));
+        }
+        if (!remove) return;
+        // Let the notification pipeline animate removal. performDismiss marks a swiped row gone up front.
+        if (registerDismissal != null) {
+            Object adapter = entryAdapter.invoke(row);
+            if (adapter != null && registerDismissal.invoke(adapter) instanceof Runnable removal) {
+                main.post(removal);
+                return;
+            }
+        }
+        if (dismissRow != null && row.isAttachedToWindow()) dismissRow.invoke(row, false);
+    }
+
+    private static void collapseReplyBackdrop(View card) {
+        ReplyBackdrop backdrop = ReplyBackdrop.activeForView(card);
+        if (backdrop != null && backdrop.replyCard() == card) backdrop.collapse();
+    }
+
     private void observeConfig(Context context) {
         if (observingConfig) return;
         observingConfig = true;
         Context app = context.getApplicationContext();
         Context source = app != null ? app : context;
+        guarded(() -> observeReplyClosed(source));
         HandlerThread thread = new HandlerThread("WeChatReplySettings");
         thread.start();
         Handler worker = new Handler(thread.getLooper());
@@ -1314,6 +1680,7 @@ public final class ReplyModule extends XposedModule {
         private final Method closeRemoteInputs, hideBanner;
         private final Class<?> wrapperType, clickType;
         private FullScreenAction action;
+        private WeakReference<ViewGroup> replyContainer = new WeakReference<>(null);
         private NotificationGesture gesture;
         private ViewGroup touchedContainer;
 
@@ -1362,6 +1729,7 @@ public final class ReplyModule extends XposedModule {
 
         private void bind(Object helper, Object entry, Object builder) throws ReflectiveOperationException {
             action = null;
+            fullScreenTarget = null;
             StatusBarNotification sbn = notification(entry);
             if (sbn == null || builder == null || !(buttons.get(builder) instanceof Map<?, ?> map)) return;
             if (!(nativeIntent.get(helper) instanceof PendingIntent intent) || intent.isImmutable()
@@ -1372,6 +1740,7 @@ public final class ReplyModule extends XposedModule {
                 if (item == null || !intent.equals(item.actionIntent) || item.getRemoteInputs() == null) continue;
                 for (RemoteInput candidate : item.getRemoteInputs()) {
                     if (isTextReply(candidate) && input.getResultKey().equals(candidate.getResultKey())) {
+                        fullScreenTarget = new ReplyTarget(entry, sbn, intent, input);
                         bindButton(helper, sbn.getKey(), intent, input, map);
                         return;
                     }
@@ -1413,6 +1782,8 @@ public final class ReplyModule extends XposedModule {
         private Object dispatch(Chain chain) throws Throwable {
             ViewGroup container = (ViewGroup) chain.getThisObject();
             MotionEvent event = (MotionEvent) chain.getArg(0);
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN && action != null)
+                replyContainer = new WeakReference<>(container);
             if (handleBackdropTap(chain, null)) return true;
             if (handleOpenReplyPull(chain, container, event, (window, down) -> {
                 if (!(bannerView.get(window) instanceof View banner) || !touches(banner, down)
@@ -1491,6 +1862,32 @@ public final class ReplyModule extends XposedModule {
                 }
             }
             return current.cancelledNativeTouch || current.handled ? true : chain.proceed();
+        }
+
+        private void closeRepliedBanner(int uid, String revision) throws ReflectiveOperationException {
+            ViewGroup container = replyContainer.get();
+            if (container == null) return;
+            Object touch = touchHandler.get(container);
+            Object entry = touch == null ? null : currentEntry.get(touch);
+            if (matchesReply(notification(entry), uid, revision)) closeRepliedBanner(entry);
+        }
+
+        private void closeRepliedBanner(Object entry) throws ReflectiveOperationException {
+            ViewGroup container = replyContainer.get();
+            if (container == null || !container.isShown() || !(bannerView.get(container) instanceof View banner)) return;
+            Object touch = touchHandler.get(container);
+            if (touch == null || currentEntry.get(touch) != entry) return;
+            Object helper = bannerHelper.get(container);
+            if (helper == null) return;
+            replyContainer.clear();
+            compactSwipeKeys.remove(banner);
+            collapseReplyBackdrop(banner);
+            // ColorOS normally starts hideBanner itself in the full-screen send callback.
+            if (replyLayout.get(banner) instanceof View holder && holder.isShown()) {
+                ReplyReveal.cancel(holder);
+                guarded(() -> closeRemoteInputs.invoke(helper));
+                hideBanner.invoke(helper, (Object) new Runnable[0]);
+            }
         }
 
         private void closeReply(ViewGroup container, View banner, String key) throws ReflectiveOperationException {
@@ -2155,6 +2552,20 @@ public final class ReplyModule extends XposedModule {
             return chain.proceed();
         }
         Object opened = chain.proceed();
+        if (Boolean.TRUE.equals(opened)) {
+            View row = anchor;
+            while (!rowType.isInstance(row) && row.getParent() instanceof View parent) row = parent;
+            if (rowType.isInstance(row) && chain.getArg(3) instanceof PendingIntent pending) {
+                replyRow = new WeakReference<>(row);
+                rowTarget = null;
+                View openedRow = row;
+                guarded(() -> {
+                    Object entry = getEntry.invoke(openedRow);
+                    if (entry != null && getSbn.invoke(entry) instanceof StatusBarNotification shown)
+                        rowTarget = new ReplyTarget(entry, shown, pending, input);
+                });
+            }
+        }
         if (change != null && Boolean.TRUE.equals(opened)) {
             shadeReplyRow = new WeakReference<>(change.target());
             shadeReplyKey = change.key();
@@ -2440,21 +2851,46 @@ public final class ReplyModule extends XposedModule {
         return true;
     }
 
-    private void closeBannerEditor(View editor) throws ReflectiveOperationException {
-        closeEditor(editor, true);
+    private void closeRowEditors(View row) throws ReflectiveOperationException {
+        closeRowEditors(row, false);
+    }
+
+    private void closeRowEditors(View row, boolean sent) throws ReflectiveOperationException {
+        // Notification rebinds can move an active editor between the two templates.
+        Object layout = getLayout.invoke(row);
+        if (layout == null) return;
+        View expanded = (View) getEditor.invoke(layout);
+        View compact = (View) headsUpEditor.get(layout);
+        closeEditor(expanded, true, sent);
+        if (compact != expanded) closeEditor(compact, true, sent);
     }
 
     private void closeEditor(View editor, boolean hideKeyboard) throws ReflectiveOperationException {
-        if (editor == null || !editor.isShown()) return;
-        Object editText = editorText.get(editor);
-        if (editText == null) return;
+        closeEditor(editor, hideKeyboard, false);
+    }
+
+    private void closeEditor(View editor, boolean hideKeyboard, boolean sent) throws ReflectiveOperationException {
+        if (editor == null) return;
+        boolean sending = sent && resetSentEditor != null && editorSending != null && editorSending.getBoolean(editor);
+        if (!editor.isShown() && !sending) return;
         ReplyReveal.cancel(editor);
-        if (hideKeyboard) {
+        if (hideKeyboard && editor.isShown()) {
             var keyboard = editor.getContext().getSystemService(android.view.inputmethod.InputMethodManager.class);
             if (keyboard != null) keyboard.hideSoftInputFromWindow(editor.getWindowToken(), 0);
         }
-        // Use the controller's immediate close so a delayed exit cannot hide the next opening.
-        defocusEditor.invoke(editText, false);
+        if (sending) {
+            // Reset clears the spinner and starts the native animated onDefocus.
+            resetSentEditor.invoke(editor);
+            return;
+        }
+        if (sent && forceEditorDefocus != null) {
+            forceEditorDefocus.invoke(editor, true, true, null);
+            return;
+        }
+        Object editText = editorText.get(editor);
+        if (editText == null) return;
+        // Gesture-driven transitions and editor switches already own their exit.
+        defocusEditor.invoke(editText, sent);
         // During a notification rebind the editor can still be visible with a defocused text field.
         if (editor.isShown() && forceEditorDefocus != null)
             forceEditorDefocus.invoke(editor, false, true, null);
@@ -2527,6 +2963,7 @@ public final class ReplyModule extends XposedModule {
     }
 
     private void watchEditorBackdrop(ReplyBackdrop backdrop, View editor, View row, boolean floating) {
+        replyRow = new WeakReference<>(row);
         if (backdrop == null) return;
         backdrop.keepForEditor(editor, () -> {
             try {

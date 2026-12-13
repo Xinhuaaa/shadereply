@@ -21,6 +21,8 @@ internal data class QQConfig(
     val clearHistory: Boolean = false,
     val historyLimit: Int = HISTORY_DEFAULT,
 ) {
+    fun saveLocal(context: Context): Boolean = save(local(context))
+
     fun save(prefs: SharedPreferences): Boolean = prefs.edit()
         .putBoolean("enabled", enabled)
         .putBoolean("bubbles", bubbles)

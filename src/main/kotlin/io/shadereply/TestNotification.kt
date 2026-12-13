@@ -18,6 +18,9 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.drawable.Icon
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import java.util.UUID
 
 internal object TestNotification {
     private const val CHANNEL = "test_notification"
@@ -62,12 +65,28 @@ internal object TestNotification {
         return bitmap
     }
 
+    fun onReply(context: Context, reply: CharSequence, revision: String?) {
+        if (WeChatConfig.read(WeChatConfig.local(context)).closeAfterReply) {
+            // SystemUI normally dismisses this after the native banner animation.
+            val manager = context.getSystemService(NotificationManager::class.java)
+            Handler(Looper.getMainLooper()).postDelayed({
+                val current = manager.activeNotifications.firstOrNull { it.id == ID && it.tag == null }
+                if (current != null && NotificationDiagnostics.revision(current.notification) == revision) {
+                    manager.cancel(ID)
+                }
+            }, 2200)
+        } else {
+            post(context, reply)
+        }
+    }
+
     fun post(context: Context, reply: CharSequence? = null): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "测试通知", NotificationManager.IMPORTANCE_HIGH))
         if (manager.getNotificationChannel(CHANNEL).importance == NotificationManager.IMPORTANCE_NONE) return false
         val builder = if (reply == null) {
-            val receiver = Intent(context, TestNotificationReceiver::class.java).setAction(REPLY)
+            val revision = UUID.randomUUID().toString()
+            val receiver = Intent(context, TestNotificationReceiver::class.java).setAction(REPLY).setIdentifier(revision)
             val inputIntent = PendingIntent.getBroadcast(context, ID, receiver, PendingIntent.FLAG_MUTABLE)
             val openIntent = Intent(context, GestureSettingsActivity::class.java).setAction(Intent.ACTION_VIEW)
             val open = PendingIntent.getActivity(context, ID, openIntent, PendingIntent.FLAG_IMMUTABLE)
@@ -86,6 +105,7 @@ internal object TestNotification {
                 shortcutManager.pushDynamicShortcut(shortcut)
             }
             Notification.Builder(context, CHANNEL)
+                .addExtras(Bundle().apply { putString(NotificationDiagnostics.REVISION, revision) })
                 .setSmallIcon(R.drawable.module_icon_foreground)
                 .setLargeIcon(avatar)
                 .setShortcutId(SHORTCUT_ID)
@@ -124,6 +144,7 @@ class TestNotificationReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != TestNotification.REPLY) return
         val reply = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(TestNotification.TEXT)
-        if (!reply.isNullOrBlank()) TestNotification.post(context, reply)
+        if (reply.isNullOrBlank()) return
+        TestNotification.onReply(context, reply, intent.identifier)
     }
 }

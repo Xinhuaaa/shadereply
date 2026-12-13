@@ -14,6 +14,7 @@
         android:description="@string/module_description"
         android:icon="@mipmap/module_icon" android:roundIcon="@mipmap/module_icon"
         android:theme="@style/SettingsTheme"
+        android:enableOnBackInvokedCallback="true"
         android:allowBackup="false" android:hasCode="true">
         <activity android:name=".GestureSettingsActivity" android:exported="true">
             <intent-filter>

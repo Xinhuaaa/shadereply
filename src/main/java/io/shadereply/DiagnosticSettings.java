@@ -17,7 +17,7 @@ final class DiagnosticSettings {
         return local(context).getBoolean(DETAILED, false);
     }
 
-    static boolean saveLocal(Context context, boolean enabled) {
-        return local(context).edit().putBoolean(DETAILED, enabled).commit();
+    static void saveLocal(Context context, boolean enabled) {
+        local(context).edit().putBoolean(DETAILED, enabled).apply();
     }
 }
