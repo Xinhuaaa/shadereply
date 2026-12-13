@@ -53,12 +53,28 @@ jobs:
         run: ./gradlew --no-daemon assembleDebug
 
       - name: Prepare release APK
+        env:
+          SHADEREPLY_SIGNING_KEYSTORE: ${{ secrets.SHADEREPLY_SIGNING_KEYSTORE }}
+          SHADEREPLY_SIGNING_CERT_SHA256: cd3e221058b8ec8f507fb09bbeb592f8fbd7f2748dbd1826fb0f2847ec51e71d
         run: |
+          set -euo pipefail
           VERSION_NAME="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)"/\1/p' build.gradle.kts)"
           mkdir -p dist
           APK_PATH="$(find build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
           test -n "$APK_PATH"
-          cp "$APK_PATH" "dist/ShadeReply-$VERSION_NAME.apk"
+          : "${SHADEREPLY_SIGNING_KEYSTORE:?Configure the repository signing keystore secret}"
+          umask 077
+          KEYSTORE="$(mktemp "$RUNNER_TEMP/shadereply.XXXXXX")"
+          trap 'rm -f -- "$KEYSTORE"' EXIT
+          printf '%s' "$SHADEREPLY_SIGNING_KEYSTORE" | base64 --decode > "$KEYSTORE"
+          unset SHADEREPLY_SIGNING_KEYSTORE
+          APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          SIGNED_APK="dist/ShadeReply-$VERSION_NAME.apk"
+          "$APKSIGNER" sign --ks "$KEYSTORE" --ks-key-alias androiddebugkey \
+            --ks-pass pass:android --key-pass pass:android --v4-signing-enabled false \
+            --out "$SIGNED_APK" "$APK_PATH"
+          "$APKSIGNER" verify --print-certs "$SIGNED_APK" |
+            grep -F "certificate SHA-256 digest: $SHADEREPLY_SIGNING_CERT_SHA256"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
