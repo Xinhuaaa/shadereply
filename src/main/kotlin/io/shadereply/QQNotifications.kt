@@ -139,6 +139,11 @@ internal object QQNotifications {
     @Volatile
     private var echoAt = 0L
 
+    @Volatile
+    private var echoText: String? = null
+
+    private val explicitCancellation = java.util.HashSet<Pair<String?, Int>>()
+
     /** RecentContactInfo fields, resolved once on the first capture. */
     @Volatile
     private var contactFields: List<java.lang.reflect.Field>? = null
@@ -291,7 +296,10 @@ internal object QQNotifications {
                     if (posted != null && posted.flags and Notification.FLAG_BUBBLE != 0 &&
                         posted.extras?.containsKey(REVISION) == true
                     ) {
-                        return@intercept null
+                        val explicit = synchronized(stateLock) {
+                            if (explicitCancellation.remove(tag to id)) false else true
+                        }
+                        if (explicit) return@intercept null
                     }
                 }
                 chain.proceed()
@@ -750,6 +758,7 @@ internal object QQNotifications {
         }
         if (intent.action == DISMISS) {
             synchronized(stateLock) { history.remove(talker) }
+            synchronized(stateLock) { explicitCancellation.add(tag to id) }
             intent.getParcelableExtra("original", PendingIntent::class.java)?.send()
             return
         }
@@ -786,11 +795,13 @@ internal object QQNotifications {
         deadline: Long,
         finish: () -> Unit,
     ) {
+        var retryScheduled = false
         try {
             if (!settings.enabled) return
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
             val done = if (text == null) markRead(talker, chatType) else sendText(talker, chatType, text)
             if (!done && SystemClock.uptimeMillis() < deadline) {
+                retryScheduled = true
                 main.postDelayed(
                     { performAction(module, context, tag, id, talker, chatType, text, revision, deadline, finish) },
                     250,
@@ -806,10 +817,12 @@ internal object QQNotifications {
             if (text != null) runCatching { markRead(talker, chatType) }
             if (text != null) {
                 echoTalker = talker
+                echoText = text
                 echoAt = SystemClock.uptimeMillis()
             }
             val latest = current(manager, tag, id, revision) ?: return
             if (text == null) {
+                synchronized(stateLock) { explicitCancellation.add(tag to id) }
                 manager.cancel(tag, id)
                 trace(module, "read_ok", "")
                 return
@@ -838,7 +851,7 @@ internal object QQNotifications {
         } catch (error: Throwable) {
             module.log(Log.WARN, TAG, "QQ notification action failed", error)
         } finally {
-            runCatching { finish() }
+            if (!retryScheduled) runCatching { finish() }
         }
     }
 
@@ -956,12 +969,17 @@ internal object QQNotifications {
         a: Notification.MessagingStyle.Message,
         b: Notification.MessagingStyle.Message,
     ): Boolean {
-        val left = a.text.toString().replace(WHITESPACE, " ").trim()
-        val right = b.text.toString().replace(WHITESPACE, " ").trim()
+        val leftRaw = a.text.toString()
+        val rightRaw = b.text.toString()
+        val left = leftRaw.replace(WHITESPACE, " ").trim()
+        val right = rightRaw.replace(WHITESPACE, " ").trim()
         if (left == right) return true
-        val shorter = if (left.length < right.length) left else right
-        val longer = if (left.length < right.length) right else left
-        return shorter.isNotEmpty() && longer.startsWith(shorter)
+        val shorterRaw = if (leftRaw.length < rightRaw.length) leftRaw else rightRaw
+        val longerRaw = if (leftRaw.length < rightRaw.length) rightRaw else leftRaw
+        val firstLine = longerRaw.substringBefore('\n').trim()
+        val shorter = shorterRaw.replace(WHITESPACE, " ").trim()
+        val first = firstLine.replace(WHITESPACE, " ").trim()
+        return shorter.isNotEmpty() && shorter == first
     }
 
     /**
@@ -978,10 +996,21 @@ internal object QQNotifications {
     private fun isEcho(source: Notification): Boolean {
         if (echoTalker == null) return false
         if (SystemClock.uptimeMillis() - echoAt > ECHO_GUARD) return false
+        val sent = echoText?.replace(WHITESPACE, " ")?.trim().orEmpty()
+        if (sent.isEmpty()) return false
         val extras = source.extras ?: return false
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-        return title == SELF_NAME || text.startsWith(SELF_PREFIX) || text.startsWith(SELF_PREFIX_TIGHT)
+        if (title != SELF_NAME && !text.startsWith(SELF_PREFIX) && !text.startsWith(SELF_PREFIX_TIGHT)) {
+            return false
+        }
+        val body = when {
+            text.startsWith(SELF_PREFIX) -> text.substring(SELF_PREFIX.length).trimStart()
+            text.startsWith(SELF_PREFIX_TIGHT) -> text.substring(SELF_PREFIX_TIGHT.length).trimStart()
+            else -> text
+        }.replace(WHITESPACE, " ").trim()
+        val firstLine = sent.substringBefore('\n').trim()
+        return body.isNotEmpty() && (body == sent || body == firstLine)
     }
 
     private fun messages(notification: Notification): List<Notification.MessagingStyle.Message> =
