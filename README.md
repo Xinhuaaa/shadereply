@@ -96,6 +96,8 @@ git -C ../coui17-main checkout 7135f75aa4346fa03e589e0e41235386f309bdd8
 
 Windows 可用 `gradlew.bat assembleDebug`。APK 位于 `build/outputs/apk/debug/`。可用 `-PcouiSource=路径` 指定已有的 COUI17 源码目录。
 
+推送与应用版本一致的 `v*` 标签（例如 `v0.1.87`）会自动构建 APK 并创建预发布版本；也可在 GitHub Actions 手动运行构建并下载 APK artifact。
+
 ## 反馈与贡献
 
 欢迎提交 Issue 和 PR。报告兼容性问题时，请附上手机型号、ColorOS 版本、ShadeReply 版本、LSPosed 框架版本、微信版本和复现步骤。分享日志前请遮盖聊天内容及个人信息。[Issues](https://github.com/Xinhuaaa/shadereply/issues) · [Pull Requests](https://github.com/Xinhuaaa/shadereply/pulls)
