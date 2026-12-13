@@ -30,6 +30,7 @@ public final class ModuleApplication extends Application implements XposedServic
             service = connected;
             settingsWorker.execute(() -> {
                 syncWeChatSettings();
+                syncQQSettings();
                 syncDiagnosticSettings();
             });
             if (connectionChanged != null) connectionChanged.run();
@@ -65,6 +66,19 @@ public final class ModuleApplication extends Application implements XposedServic
                     connected.getRemotePreferences(WeChatConfig.GROUP));
         } catch (RuntimeException error) {
             android.util.Log.w("ShadeReplyWeChat", "Could not sync WeChat settings", error);
+            return false;
+        }
+    }
+
+    boolean syncQQSettings() {
+        XposedService connected = service;
+        if (connected == null) return false;
+        try {
+            var prefs = QQConfig.Companion.local(this);
+            return QQConfig.Companion.read(prefs).save(
+                    connected.getRemotePreferences(QQConfig.GROUP));
+        } catch (RuntimeException error) {
+            android.util.Log.w("ShadeReplyQQ", "Could not sync QQ settings", error);
             return false;
         }
     }
