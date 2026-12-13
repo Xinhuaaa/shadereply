@@ -2,6 +2,7 @@ package io.shadereply
 
 import android.app.Application
 import android.app.AppComponentFactory
+import android.app.BroadcastOptions
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -28,6 +29,7 @@ import android.os.Handler
 import android.os.Bundle
 import android.os.Looper
 import android.os.PersistableBundle
+import android.os.ResultReceiver
 import android.os.SystemClock
 import android.os.UserHandle
 import android.util.Log
@@ -45,6 +47,8 @@ internal object WeChatNotifications {
     private const val CHAT = "com.tencent.mm.ui.chatting.ChattingUI"
     private const val ACTION = "io.shadereply.notification."
     private const val REPLY = ACTION + "REPLY"
+    const val REPLY_CLOSED = ACTION + "REPLY_CLOSED"
+    const val EXIT_CALLBACK = ACTION + "EXIT_CALLBACK"
     private const val READ = ACTION + "READ"
     private const val DISMISS = ACTION + "DISMISS"
     private const val TRANSCRIBE = ACTION + "TRANSCRIBE"
@@ -53,7 +57,6 @@ internal object WeChatNotifications {
     private const val CONVERSATION = ACTION + "CONVERSATION"
     private const val MESSAGE_ID = NotificationDiagnostics.MESSAGE_ID
     private const val SHORTCUT_ICON_VERSION = ACTION + "ICON_VERSION"
-    private const val HISTORY_LIMIT = 7
     private const val TEXT_MESSAGE = 1
     private const val QUOTED_MESSAGE = 822083633
     private val messageCount = Regex("""^\[\d+条]\s*""")
@@ -62,6 +65,7 @@ internal object WeChatNotifications {
     private val main = Handler(Looper.getMainLooper())
     private val currentTalker = ThreadLocal<Incoming>()
     private val currentPost = ThreadLocal<ConversationPost>()
+    private val closingReply = ThreadLocal<Boolean>()
     private val history = LinkedHashMap<String, History>()
     private val pendingMedia = LinkedHashMap<String, ArrayDeque<PendingMedia>>()
     private val avatars = LinkedHashMap<String, Icon>()
@@ -84,7 +88,15 @@ internal object WeChatNotifications {
 
     private data class Incoming(val talker: String, val content: String, val type: Int, val message: Any?)
     private data class ConversationPost(val talker: String, val notification: Notification)
-    private data class History(val revision: String, val messages: List<Notification.MessagingStyle.Message>)
+    private data class History(
+        val revision: String, val messages: List<Notification.MessagingStyle.Message>, val retained: Boolean = false,
+    )
+
+    private fun remember(talker: String, entry: History) = synchronized(stateLock) {
+        history.remove(talker)
+        history[talker] = entry
+        if (history.size > 64) history.remove(history.keys.first())
+    }
     private data class PendingMedia(val instance: Any, val body: String, val type: Int, val captured: Long)
 
     @JvmStatic
@@ -122,6 +134,9 @@ internal object WeChatNotifications {
 
     private fun updateSettings(module: XposedModule, prefs: SharedPreferences, loader: ClassLoader) {
         settings = WeChatConfig.read(prefs)
+        if (!settings.keepReplyHistory) synchronized(stateLock) {
+            history.values.removeAll { it.retained }
+        }
         if (!settings.enabled) {
             synchronized(stateLock) {
                 history.clear()
@@ -167,11 +182,7 @@ internal object WeChatNotifications {
                         .onFailure { module.log(Log.WARN, TAG, "Message preview hooks unavailable", it) }
                         .getOrNull()
                     if (process == PACKAGE) {
-                        voice = runCatching {
-                            val flags = android.content.pm.PackageManager.PackageInfoFlags.of(0)
-                            if (context.packageManager.getPackageInfo(PACKAGE, flags).longVersionCode == 3180L)
-                                WeChatVoice(loader) else null
-                        }
+                        voice = runCatching { WeChatVoice(loader) }
                             .onFailure { module.log(Log.WARN, TAG, "Voice transcription unavailable", it) }.getOrNull()
                     }
                     if (process == PACKAGE) reading?.let { read ->
@@ -330,7 +341,8 @@ internal object WeChatNotifications {
         module.hook(cancel).intercept { chain ->
             // WeChat clears the notification as soon as ChattingUI opens. SystemUI owns
             // dismissal once it has turned one of our conversation notifications into a bubble.
-            if (settings.enabled && settings.bubbles && chain.getArg(2) == android.os.Process.myUserHandle()) {
+            if (closingReply.get() != true && settings.enabled && settings.bubbles &&
+                chain.getArg(2) == android.os.Process.myUserHandle()) {
                 val manager = chain.thisObject as NotificationManager
                 val notification = runCatching { active(manager, chain.getArg(0) as? String, chain.getArg(1) as Int) }
                     .getOrNull()
@@ -423,8 +435,11 @@ internal object WeChatNotifications {
         val id = intent.getIntExtra("id", 0)
         val manager = context.getSystemService(NotificationManager::class.java)
         val notification = active(manager, tag, id)
-        if (notification == null || notification.extras.getString(CONVERSATION) != conversationId(talker) ||
-            messages(notification).none { it.extras.getString(MESSAGE_ID) == messageId }) {
+        val cached = synchronized(stateLock) {
+            history[talker]?.messages?.any { it.extras.getString(MESSAGE_ID) == messageId } == true
+        }
+        if (!cached && (notification == null || notification.extras.getString(CONVERSATION) != conversationId(talker) ||
+            messages(notification).none { it.extras.getString(MESSAGE_ID) == messageId })) {
             NotificationDiagnostics.record(module, messageId, "voice_skipped", "reason=notification_changed")
             return
         }
@@ -455,6 +470,18 @@ internal object WeChatNotifications {
             if (!settings.enabled) return@post skipped("module_disabled")
             runCatching {
                 val manager = context.getSystemService(NotificationManager::class.java)
+                // Cancellation may still be in flight. Never repost a closed conversation.
+                val retained = synchronized(stateLock) {
+                    val saved = history[talker]?.takeIf { it.retained } ?: return@synchronized false
+                    val updated = saved.messages.toMutableList()
+                    val index = updated.indexOfFirst { it.extras.getString(MESSAGE_ID) == messageId }
+                    if (index >= 0) {
+                        updated[index] = update(updated[index])
+                        history[talker] = saved.copy(messages = updated)
+                    }
+                    true
+                }
+                if (retained) return@runCatching
                 val notification = active(manager, tag, id) ?: return@runCatching skipped("row_missing")
                 if (notification.extras.getString(CONVERSATION) != conversationId(talker))
                     return@runCatching skipped("row_replaced")
@@ -471,7 +498,9 @@ internal object WeChatNotifications {
                     })
                 if (current(manager, tag, id, revision) != null) {
                     manager.notify(tag, id, builder.build())
-                    synchronized(stateLock) { history[talker] = History(revision, messages) }
+                    synchronized(stateLock) {
+                        if (history[talker]?.revision == revision) history[talker] = History(revision, messages)
+                    }
                     NotificationDiagnostics.record(module, messageId, "media_update_posted",
                         "has_attachment=${messages[index].dataUri != null} index=$index count=${messages.size}")
                 } else skipped("revision_changed")
@@ -534,14 +563,23 @@ internal object WeChatNotifications {
         val previousForChat = previous?.takeIf { it.extras.getString(CONVERSATION) == conversation }
         val entries = synchronized(stateLock) {
             // Read the active notification too when Android switches between WeChat main and :push.
-            val stored = history[talker]?.takeIf { it.revision == previousForChat?.extras?.getString(REVISION) }
-            val old = stored?.messages ?: previousForChat?.let(::messages).orEmpty()
+            val stored = history[talker]
+            val old = when {
+                stored?.retained == true && config.keepReplyHistory &&
+                    (previousForChat == null || stored.revision == previousForChat.extras.getString(REVISION)) ->
+                    stored.messages.takeLast(config.historyLimit)
+                previousForChat == null -> emptyList()
+                stored != null && stored.revision == previousForChat.extras.getString(REVISION) -> stored.messages
+                else -> messages(previousForChat)
+            }
             val newest = old.lastOrNull()
             val duplicate = newest?.timestamp == message.timestamp && newest.text == message.text &&
                 newest.senderPerson?.key == message.senderPerson?.key
-            val messages = if (duplicate) old else (old + message).takeLast(HISTORY_LIMIT)
-            history[talker] = History(revision, messages)
-            if (history.size > 64) history.remove(history.keys.first())
+            // Leave room for the incoming message even when only one previous reply is retained.
+            val limit = if (config.closeAfterReply && config.keepReplyHistory)
+                maxOf(WeChatConfig.DEFAULT_HISTORY_LIMIT, config.historyLimit + 1) else WeChatConfig.DEFAULT_HISTORY_LIMIT
+            val messages = (if (duplicate) old else old + message).takeLast(limit)
+            remember(talker, History(revision, messages))
             messages
         }
         return Notification.Builder.recoverBuilder(context, source.clone()).apply {
@@ -732,6 +770,11 @@ internal object WeChatNotifications {
             finish()
             return
         }
+        // Sending or marking read can synchronously remove the notification and its live history.
+        val beforeSend = if (text == null) null else active(manager, tag, id)?.takeIf {
+            it.extras.getString(CONVERSATION) == conversationId(talker)
+        }
+        val cached = synchronized(stateLock) { history[talker] }
         val result = runCatching {
             if (text == null) reading?.mark(talker) else reply?.send(talker, text)
         }.onFailure { module.log(Log.WARN, TAG, "WeChat notification action failed", it) }
@@ -746,33 +789,45 @@ internal object WeChatNotifications {
             if (text != null) {
                 NotificationDiagnostics.record(module, revision, "reply_queue_result", "result=${result ?: "unavailable"}")
             }
-            val latest = if (text == null) current(manager, tag, id, revision) else {
-                // A new message can replace the row while the user is typing. The reply still
-                // belongs to the original conversation, even if the row is no longer present.
-                val conversation = conversationId(talker)
-                active(manager, tag, id)?.takeIf { it.extras.getString(CONVERSATION) == conversation }
-            }
-            if (latest == null) {
-                if (text != null) NotificationDiagnostics.record(module, revision, "reply_refresh_skipped", "reason=row_changed")
-                return
-            }
-            val latestRevision = latest.extras.getString(REVISION) ?: return
+            val latestRevision = beforeSend?.extras?.getString(REVISION) ?: revision
             if (result != WeChatMethods.ActionResult.DONE) {
+                val latest = current(manager, tag, id, latestRevision) ?: return
                 manager.notify(tag, id, Notification.Builder.recoverBuilder(context, latest.clone())
                     .setOnlyAlertOnce(true).build())
             } else if (text == null) {
-                manager.cancel(tag, id)
+                if (current(manager, tag, id, revision) != null) manager.cancel(tag, id)
             } else {
-                val prior = synchronized(stateLock) {
-                    history[talker]?.takeIf { it.revision == latestRevision }?.messages
-                } ?: messages(latest)
-                val messages = appendReply(prior, text, settings.clearHistory)
-                runCatching { reading?.mark(talker) }
+                val config = settings
+                val prior = cached?.takeIf { it.revision == latestRevision }?.messages
+                    ?: beforeSend?.let(::messages).orEmpty()
+                val messages = appendReply(prior, text, config)
+                if (!config.closeAfterReply && current(manager, tag, id, latestRevision) != null) {
+                    runCatching { reading?.mark(talker) }
+                }
                 val afterRead = active(manager, tag, id)
                 if (afterRead != null && afterRead.extras.getString(REVISION) != latestRevision) {
                     NotificationDiagnostics.record(module, revision, "reply_refresh_skipped", "reason=revision_changed")
                     return
                 }
+                if (config.closeAfterReply || beforeSend == null) {
+                    synchronized(stateLock) {
+                        val existing = history[talker]
+                        if (existing == null || existing === cached || existing.revision == latestRevision) {
+                            if (config.keepReplyHistory) {
+                                remember(talker, History(latestRevision, messages.takeLast(config.historyLimit), retained = true))
+                            } else {
+                                history.remove(talker)
+                            }
+                        }
+                    }
+                    if (config.closeAfterReply) {
+                        closeAfterAnimation(module, context, manager, tag, id, talker, latestRevision)
+                    }
+                    NotificationDiagnostics.record(module, revision, "reply_notification_dismissed",
+                        "source=wechat retained=${config.keepReplyHistory}")
+                    return
+                }
+                val latest = afterRead ?: beforeSend
                 val builder = Notification.Builder.recoverBuilder(context, latest.clone())
                     .setOnlyAlertOnce(true).setAutoCancel(true).setStyle(Notification.MessagingStyle(self).apply {
                         setGroupConversation(latest.extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION))
@@ -783,13 +838,53 @@ internal object WeChatNotifications {
                 if (afterRead == null && latest.group == null && latest.bubbleMetadata == null) {
                     builder.setGroup("shadereply.replied").setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
                 }
-                synchronized(stateLock) { history[talker] = History(latestRevision, messages) }
+                remember(talker, History(latestRevision, messages))
                 manager.notify(tag, id, builder.build())
                 NotificationDiagnostics.record(module, revision, "reply_refresh_posted",
                     "count=${messages.size} attachments=${messages.count { it.dataUri != null }}")
             }
         } finally {
             finish()
+        }
+    }
+
+    private fun closeAfterAnimation(
+        module: XposedModule, context: Context, manager: NotificationManager, tag: String?, id: Int,
+        talker: String, revision: String,
+    ) {
+        // Marking read can remove the banner synchronously. Let SystemUI finish its exit first.
+        val callback = object : ResultReceiver(main), Runnable {
+            private var done = false
+
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) = run()
+
+            override fun run() {
+                if (done) return
+                done = true
+                main.removeCallbacks(this)
+                runCatching {
+                    if (current(manager, tag, id, revision) == null) return
+                    runCatching { reading?.mark(talker) }
+                    if (current(manager, tag, id, revision) == null) return
+                    closingReply.set(true)
+                    try {
+                        manager.cancel(tag, id)
+                    } finally {
+                        closingReply.remove()
+                    }
+                }.onFailure { module.log(Log.WARN, TAG, "Could not clear the replied notification", it) }
+            }
+        }
+        main.postDelayed(callback, 2200)
+        runCatching {
+            val closed = Intent(REPLY_CLOSED).setPackage("com.android.systemui")
+                .putExtra(REVISION, revision)
+                .putExtra(EXIT_CALLBACK, callback)
+            val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
+            context.sendBroadcast(closed, null, options.toBundle())
+        }.onFailure {
+            module.log(Log.WARN, TAG, "Could not close the reply window", it)
+            callback.run()
         }
     }
 
@@ -801,11 +896,11 @@ internal object WeChatNotifications {
             ?.notification
 
     private fun appendReply(
-        previous: List<Notification.MessagingStyle.Message>, text: String, clearReceived: Boolean,
+        previous: List<Notification.MessagingStyle.Message>, text: String, config: WeChatConfig,
     ): List<Notification.MessagingStyle.Message> {
-        val kept = if (clearReceived) previous.filter { it.senderPerson?.key == self.key } else previous
+        val kept = if (config.clearHistory) previous.filter { it.senderPerson?.key == self.key } else previous
         return (kept + Notification.MessagingStyle.Message(text, System.currentTimeMillis(), self))
-            .takeLast(HISTORY_LIMIT)
+            .takeLast(if (config.closeAfterReply) config.historyLimit else WeChatConfig.DEFAULT_HISTORY_LIMIT)
     }
 
     private fun messages(notification: Notification): List<Notification.MessagingStyle.Message> =

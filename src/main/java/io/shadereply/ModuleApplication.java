@@ -1,12 +1,16 @@
 package io.shadereply;
 
 import android.app.Application;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import io.github.libxposed.service.XposedService;
 import io.github.libxposed.service.XposedServiceHelper;
 
 public final class ModuleApplication extends Application implements XposedServiceHelper.OnServiceListener {
     static final String SYSTEM_UI = "com.android.systemui";
     private volatile XposedService service;
+    // Keep preference writes ordered across activity recreation and service reconnects.
+    final Executor settingsWorker = Executors.newSingleThreadExecutor();
     private Runnable connectionChanged;
 
     @Override public void onCreate() {
@@ -24,8 +28,10 @@ public final class ModuleApplication extends Application implements XposedServic
     @Override public void onServiceBind(XposedService connected) {
         getMainExecutor().execute(() -> {
             service = connected;
-            syncWeChatSettings();
-            syncDiagnosticSettings();
+            settingsWorker.execute(() -> {
+                syncWeChatSettings();
+                syncDiagnosticSettings();
+            });
             if (connectionChanged != null) connectionChanged.run();
         });
     }

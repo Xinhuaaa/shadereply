@@ -32,12 +32,10 @@ record GestureConfig(boolean hold, int holdMs, boolean pull, int bannerDp, int s
                 prefs.getInt(COLUMNS[3], DEFAULT.bannerDp), prefs.getInt(COLUMNS[4], DEFAULT.shadeDp));
     }
 
-    boolean save(Context context) {
-        boolean saved = prefs(context).edit().putBoolean(COLUMNS[0], hold)
+    void saveLocal(Context context) {
+        prefs(context).edit().putBoolean(COLUMNS[0], hold)
                 .putInt(COLUMNS[1], holdMs).putBoolean(COLUMNS[2], pull)
-                .putInt(COLUMNS[3], bannerDp).putInt(COLUMNS[4], shadeDp).commit();
-        if (saved) context.getContentResolver().notifyChange(URI, null, 0);
-        return saved;
+                .putInt(COLUMNS[3], bannerDp).putInt(COLUMNS[4], shadeDp).apply();
     }
 
     Object[] toRow() {
