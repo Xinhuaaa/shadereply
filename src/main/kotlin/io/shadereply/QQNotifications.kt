@@ -1,6 +1,8 @@
 package io.shadereply
 
 import android.app.AppComponentFactory
+import android.app.Application
+import android.app.Instrumentation
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -18,7 +20,6 @@ import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.Shader
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.BitmapDrawable
@@ -39,8 +40,8 @@ import java.util.UUID
 /**
  * QQ notification enhancement.
  *
- * Unlike WeChat, every QQ reflection target can be located by name, so no DexKit scan is needed:
- *  - the only notification funnel is showNotification(...) on [API_IMPL], reachable via QRoute;
+ * QQ's builders provide conversation metadata for showNotification(...) on [API_IMPL].
+ * When those hooks are bypassed, the framework post can use QQ's own click intent.
  *  - replies go through [SEND_HELPER].sendText(peerUid, chatType, content);
  *  - mark-as-read goes through [CHATS_UTIL].clearUnreadCount(peerUid, chatType, guildId).
  *
@@ -85,12 +86,16 @@ internal object QQNotifications {
     private const val MSG_BUILDER = "com.tencent.qqnt.notification.struct.MsgNotificationElementBuilder"
     private const val RCI = "com.tencent.qqnt.kernel.nativeinterface.RecentContactInfo"
     private const val MSG_ITEM = "com.tencent.qqnt.kernel.nativeinterface.MsgNotifyItem"
+    private const val UIN_PROCESSOR = "com.tencent.qqnt.notification.struct.BaseUinTypeProcessor"
+    private const val MOBILE_QQ = "mqq.app.MobileQQ"
+    private const val APP_INTERFACE = "com.tencent.mobileqq.app.QQAppInterface"
     private const val ROUTE = "com.tencent.mobileqq.qroute.QRoute"
     private const val SEND_HELPER = "com.tencent.qqnt.aio.api.IMsgSendHelper"
     private const val CHATS_UTIL = "com.tencent.qqnt.chats.api.IChatsUtil"
 
     /** QQNT chatType: 1 is a private chat, 2 is a group. */
     private const val CHAT_TYPE_GROUP = 2
+    private const val CHAT_TYPE_PRIVATE = 1
 
     /** The name QQ itself renders for messages we sent; used to recognise our own echo. */
     private const val SELF_NAME = "我"
@@ -123,10 +128,10 @@ internal object QQNotifications {
 
     private var process = ""
     private var attached = false
-    private var loader: ClassLoader? = null
+    @Volatile private var loader: ClassLoader? = null
 
-    @Volatile
-    private var app: Context? = null
+    private val clickTargets = LinkedHashMap<PendingIntent, ClickTarget>()
+    private val hookedProcessors = HashSet<Class<*>>()
 
     private var preferenceListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
 
@@ -144,10 +149,6 @@ internal object QQNotifications {
 
     private val explicitCancellation = java.util.HashSet<Pair<String?, Int>>()
 
-    /** RecentContactInfo fields, resolved once on the first capture. */
-    @Volatile
-    private var contactFields: List<java.lang.reflect.Field>? = null
-
     private data class Incoming(
         val talker: String,
         val uin: Long,
@@ -156,9 +157,13 @@ internal object QQNotifications {
         val sender: String?,
         val unread: Long,
         val captured: Long,
+        val senderUin: Long = 0L,
+        val senderUid: String? = null,
     )
 
     private data class History(val revision: String, val messages: List<Notification.MessagingStyle.Message>)
+
+    private data class ClickTarget(val pending: PendingIntent, val context: Context, val incoming: Incoming)
 
     @JvmStatic
     fun onModuleLoaded(processName: String) {
@@ -189,11 +194,22 @@ internal object QQNotifications {
         name == PACKAGE || name.startsWith("$PACKAGE:")
 
     private fun attach(module: XposedModule, classLoader: ClassLoader) {
-        hookShowNotification(module, classLoader)
+        runCatching { hookShowNotification(module, classLoader) }
+            .onFailure { trace(module, "qq_show_hook_failed", NotificationDiagnostics.errorType(it)) }
         hookElementBuilder(module, classLoader)
         hookBubbleCancellation(module)
         hookActions(module, classLoader)
-        hookEchoPosts(module)
+        runCatching {
+            val onCreate = Instrumentation::class.java.getDeclaredMethod("callApplicationOnCreate", Application::class.java)
+            module.hook(onCreate).intercept { chain ->
+                val result = chain.proceed()
+                val app = chain.getArg(0) as? Application
+                if (app?.packageName == PACKAGE) hookClickContact(module, app.classLoader)
+                result
+            }
+        }.onFailure { trace(module, "qq_application_hook_failed", NotificationDiagnostics.errorType(it)) }
+        hookClickTargetCreation(module)
+        hookNotificationPosts(module)
         module.log(Log.INFO, TAG, "QQ hooks ready ($process)", null)
     }
 
@@ -216,7 +232,6 @@ internal object QQNotifications {
         )
         module.hook(show).intercept { chain ->
             val context = chain.getArg(0) as? Context
-            if (context != null && app == null) app = context.applicationContext
             val source = chain.getArg(4) as? Notification
             if (context == null || source == null || !settings.enabled) {
                 return@intercept chain.proceed()
@@ -230,14 +245,18 @@ internal object QQNotifications {
             val id = (chain.getArg(3) as? Int) ?: 0
             val cancel = (chain.getArg(5) as? Boolean) ?: false
             val captured = taken()
+            if (isChatChannel(source)) {
+                trace(module, "qq_show_notification", "peer=${captured != null} summary=${isSummary(source)}")
+            }
             if (isEcho(source)) {
-                trace(module, "qq_echo_dropped", "id=$id")
+                trace(module, "qq_echo_dropped", "")
                 return@intercept null
             }
-            val enhanced = runCatching { enhance(context, source, captured, postedTag, id) }
+            val enhanced = runCatching { enhance(module, context, source, captured, postedTag, id) }
                 .onFailure { trace(module, "qq_enhance_failed", it.javaClass.simpleName) }
                 .getOrNull()
             if (enhanced == null) return@intercept chain.proceed()
+            trace(module, "qq_enhanced", "")
             chain.proceed(arrayOf(context, uniqueId, chain.getArg(2), id, enhanced, cancel))
         }
     }
@@ -262,7 +281,10 @@ internal object QQNotifications {
                 val build = builder.getDeclaredMethod(method)
                 module.hook(build).intercept { chain ->
                     val result = chain.proceed()
-                    runCatching { capture(chain.thisObject) }
+                    runCatching {
+                        capture(chain.thisObject)
+                        trace(module, "qq_builder", "builder=$method peer=${current.get() != null}")
+                    }
                         .onFailure { trace(module, "qq_capture_failed", it.javaClass.simpleName) }
                     result
                 }
@@ -310,12 +332,10 @@ internal object QQNotifications {
     }
 
     /**
-     * QQ announces a message we just sent as a notification of its own, and that one is posted
-     * straight through [NotificationManager] instead of the IQQNotificationApi funnel. Swallowing it
-     * needs a second hook, otherwise SystemUI groups it into the same conversation and the reply
-     * shows up twice.
+     * Covers QQ posts that bypass its builders and filters the extra notification QQ can post
+     * after an inline reply.
      */
-    private fun hookEchoPosts(module: XposedModule) {
+    private fun hookNotificationPosts(module: XposedModule) {
         val untagged = runCatching {
             NotificationManager::class.java.getDeclaredMethod(
                 "notify",
@@ -337,9 +357,21 @@ internal object QQNotifications {
             runCatching {
                 module.hook(method).intercept { chain ->
                     val source = chain.getArg(notification) as? Notification
-                    if (source != null && isEcho(source)) {
+                    if (source == null || !settings.enabled || source.extras?.containsKey(REVISION) == true) {
+                        return@intercept chain.proceed()
+                    }
+                    if (isEcho(source)) {
                         trace(module, "qq_echo_post_dropped", "")
                         return@intercept null
+                    }
+                    // notify(id, notification) delegates to this overload. Enhance once here.
+                    if (notification == 2 && isChatChannel(source) && !isSummary(source)) {
+                        val tag = chain.getArg(0) as? String
+                        val id = chain.getArg(1) as Int
+                        val enhanced = runCatching { enhanceAtPost(module, source, tag, id) }
+                            .onFailure { trace(module, "qq_post_enhance_failed", NotificationDiagnostics.errorType(it)) }
+                            .getOrNull()
+                        if (enhanced != null) return@intercept chain.proceed(arrayOf(tag, id, enhanced))
                     }
                     chain.proceed()
                 }
@@ -406,7 +438,7 @@ internal object QQNotifications {
             val value = runCatching { field.get(builder) }.getOrNull() ?: continue
             when {
                 contactType != null && contactType.isInstance(value) -> {
-                    captureContact(value)
+                    readContact(value)?.let(current::set)
                     return
                 }
                 itemType != null && itemType.isInstance(value) -> {
@@ -417,22 +449,15 @@ internal object QQNotifications {
         }
     }
 
-    private fun captureContact(contact: Any) {
-        val fields = contactFields ?: run {
-            val type = Class.forName(RCI, false, contact.javaClass.classLoader)
-            val list = listOf(
-                "peerUid", "peerUin", "chatType", "peerName", "remark", "sendNickName", "sendMemberName",
-                "unreadCnt",
-            )
-                .mapNotNull { runCatching { type.getField(it) }.getOrNull() }
-            contactFields = list
-            list
-        }
+    private fun readContact(contact: Any): Incoming? {
+        val fields = listOf(
+            "peerUid", "peerUin", "chatType", "peerName", "remark", "sendNickName", "sendMemberName",
+            "unreadCnt", "senderUin", "senderUid",
+        ).mapNotNull { runCatching { contact.javaClass.getField(it) }.getOrNull() }
         val values = fields.associate { field ->
             field.name to runCatching { field.get(contact) }.getOrNull()
         }
-        val talker = values["peerUid"] as? String ?: return
-        if (talker.isBlank()) return
+        val talker = (values["peerUid"] as? String)?.takeIf(String::isNotBlank) ?: return null
         val uin = (values["peerUin"] as? Number)?.toLong() ?: 0L
         val chatType = (values["chatType"] as? Int) ?: 1
         val remark = (values["remark"] as? String).orEmpty()
@@ -440,16 +465,16 @@ internal object QQNotifications {
         val nick = (values["sendNickName"] as? String).orEmpty()
         val member = (values["sendMemberName"] as? String).orEmpty()
         val unread = (values["unreadCnt"] as? Number)?.toLong() ?: 0L
-        current.set(
-            Incoming(
-                talker = talker,
-                uin = uin,
-                chatType = chatType,
-                conversation = remark.ifEmpty { name },
-                sender = member.ifEmpty { nick }.ifEmpty { null },
-                unread = unread,
-                captured = SystemClock.uptimeMillis(),
-            )
+        return Incoming(
+            talker = talker,
+            uin = uin,
+            chatType = chatType,
+            conversation = remark.ifEmpty { name },
+            sender = member.ifEmpty { nick }.ifEmpty { null },
+            unread = unread,
+            captured = SystemClock.uptimeMillis(),
+            senderUin = (values["senderUin"] as? Number)?.toLong() ?: 0L,
+            senderUid = (values["senderUid"] as? String)?.takeIf(String::isNotBlank),
         )
     }
 
@@ -473,6 +498,8 @@ internal object QQNotifications {
                 sender = null,
                 unread = badge?.toLong() ?: 0L,
                 captured = SystemClock.uptimeMillis(),
+                senderUin = (read(info, "getSenderUin") as? Number)?.toLong() ?: 0L,
+                senderUid = (read(info, "getSenderUid") as? String)?.takeIf(String::isNotBlank),
             )
         )
     }
@@ -493,7 +520,158 @@ internal object QQNotifications {
 
     // ------------------------------------------------------------- enhance
 
+    private fun isChatChannel(source: Notification): Boolean =
+        source.channelId == CHANNEL || source.channelId == GROUP_CHANNEL
+
+    private fun isSummary(source: Notification): Boolean =
+        source.flags and Notification.FLAG_GROUP_SUMMARY != 0
+
+    private fun hookClickContact(module: XposedModule, classLoader: ClassLoader) {
+        runCatching {
+            val processor = Class.forName(UIN_PROCESSOR, false, classLoader)
+            synchronized(hookedProcessors) {
+                if (processor in hookedProcessors) return
+                val contactField = processor.declaredFields.single { it.type.name == RCI }
+                    .apply { isAccessible = true }
+                val create = processor.getDeclaredMethod("m", Int::class.javaPrimitiveType, Intent::class.java)
+                module.hook(create).intercept { chain ->
+                    val result = chain.proceed()
+                    if (result is PendingIntent && settings.enabled) {
+                        runCatching {
+                            val contact = contactField.get(chain.thisObject)?.let(::readContact)
+                            val matched = synchronized(clickTargets) {
+                                val target = clickTargets[result]
+                                if (contact == null || target?.pending !== result ||
+                                    contact.talker != target.incoming.talker ||
+                                    contact.chatType != target.incoming.chatType ||
+                                    (contact.uin != 0L && target.incoming.uin != 0L && contact.uin != target.incoming.uin)
+                                ) {
+                                    false
+                                } else {
+                                    clickTargets[result] = target.copy(incoming = contact)
+                                    true
+                                }
+                            }
+                            if (matched) loader = classLoader
+                            trace(module, "qq_click_contact", "matched=$matched uin=${(contact?.senderUin ?: 0) > 0}")
+                        }.onFailure { trace(module, "qq_click_contact_failed", NotificationDiagnostics.errorType(it)) }
+                    }
+                    result
+                }
+                hookedProcessors.add(processor)
+            }
+            val builder = Class.forName(BUILDER, false, classLoader).getDeclaredMethod("b")
+            val deoptimized = module.deoptimize(builder)
+            trace(module, "qq_contact_hook_ready", "deoptimized=$deoptimized")
+        }.onFailure { trace(module, "qq_contact_hook_failed", NotificationDiagnostics.errorType(it)) }
+    }
+
+    private fun hookClickTargetCreation(module: XposedModule) {
+        PendingIntent::class.java.declaredMethods.forEach { factory ->
+            if (factory.name != "getActivity" && factory.name != "getBroadcast") return@forEach
+            val types = factory.parameterTypes
+            if (types.size < 4 || types[0] != Context::class.java || types[2] != Intent::class.java) {
+                return@forEach
+            }
+            runCatching {
+                module.hook(factory).intercept { chain ->
+                    val result = chain.proceed()
+                    val context = chain.getArg(0) as? Context
+                    val click = chain.getArg(2) as? Intent
+                    if (result is PendingIntent && context?.packageName == PACKAGE) {
+                        val incoming = if (settings.enabled && click != null) {
+                            runCatching { readClickTarget(click) }
+                                .onFailure { trace(module, "qq_click_capture_failed", NotificationDiagnostics.errorType(it)) }
+                                .getOrNull()
+                        } else {
+                            null
+                        }
+                        synchronized(clickTargets) {
+                            // Android can return a new wrapper for an updated token.
+                            clickTargets.remove(result)
+                            if (incoming != null) {
+                                clickTargets[result] = ClickTarget(result, context.applicationContext ?: context, incoming)
+                                if (clickTargets.size > 128) clickTargets.remove(clickTargets.keys.first())
+                            }
+                        }
+                        if (incoming != null) {
+                            val appLoader = context.applicationContext?.classLoader ?: context.classLoader
+                            hookClickContact(module, appLoader)
+                            // The actual frame identifies the defining loader even under QQ's class loader wrappers.
+                            if (android.os.Build.VERSION.SDK_INT >= 37) {
+                                runCatching {
+                                    StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk { frames ->
+                                        frames.filter { it.className == UIN_PROCESSOR }.findFirst()
+                                            .orElse(null)?.declaringClass?.classLoader
+                                    }?.takeIf { it !== appLoader }?.let { hookClickContact(module, it) }
+                                }.onFailure { trace(module, "qq_contact_stack_failed", NotificationDiagnostics.errorType(it)) }
+                            }
+                            trace(module, "qq_click_captured", "factory=${factory.name}")
+                        }
+                    }
+                    result
+                }
+            }.onFailure {
+                trace(module, "qq_click_hook_failed", "${factory.name} ${NotificationDiagnostics.errorType(it)}")
+            }
+        }
+    }
+
+    private fun enhanceAtPost(
+        module: XposedModule,
+        source: Notification,
+        tag: String?,
+        id: Int,
+    ): Notification? {
+        if (source.visibility == Notification.VISIBILITY_SECRET) return null
+        val pending = source.contentIntent ?: return null
+        val target = synchronized(clickTargets) {
+            clickTargets[pending]?.takeIf {
+                it.pending === pending && SystemClock.uptimeMillis() - it.incoming.captured < 10_000
+            }
+        }
+        trace(module, "qq_post_click_target", "peer=${target != null}")
+        if (target == null) return null
+        val enhanced = enhance(module, target.context, source, target.incoming, tag, id) ?: return null
+        trace(module, "qq_post_enhanced", "")
+        return enhanced
+    }
+
+    private fun readClickTarget(click: Intent): Incoming? {
+        if ((click.component?.packageName ?: click.`package`) != PACKAGE) return null
+        if (!click.getBooleanExtra("key_notification_click_action", false)) return null
+        val talker = click.getStringExtra("key_peerId")?.takeIf(String::isNotBlank) ?: return null
+        val chatType = click.getIntExtra("key_chat_type", 0)
+        if (chatType != CHAT_TYPE_PRIVATE && chatType != CHAT_TYPE_GROUP) return null
+        val uin = click.getLongExtra("key_peerUin", 0L)
+        return Incoming(
+            talker = talker,
+            uin = uin,
+            chatType = chatType,
+            conversation = click.getStringExtra("key_chat_name").orEmpty(),
+            sender = null,
+            unread = 0L,
+            captured = SystemClock.uptimeMillis(),
+        )
+    }
+
+    private fun loadSenderIcon(module: XposedModule, uin: Long): Icon? {
+        if (uin <= 0) return null
+        val classLoader = loader ?: return null
+        return runCatching {
+            val mobileQQ = Class.forName(MOBILE_QQ, false, classLoader)
+            val app = mobileQQ.getField("sMobileQQ").get(null) ?: return null
+            val runtime = mobileQQ.getMethod("peekAppRuntime").invoke(app) ?: return null
+            val qq = Class.forName(APP_INTERFACE, false, classLoader)
+            if (!qq.isInstance(runtime)) return null
+            val bitmap = qq.getMethod("getFaceBitmap", String::class.java, Boolean::class.javaPrimitiveType)
+                .invoke(runtime, uin.toString(), true) as? Bitmap
+            bitmap?.takeUnless(Bitmap::isRecycled)?.let(Icon::createWithBitmap)
+        }.onFailure { trace(module, "qq_sender_avatar_failed", NotificationDiagnostics.errorType(it)) }.getOrNull()
+    }
+
     private fun enhance(
+        module: XposedModule,
         context: Context,
         source: Notification,
         incoming: Incoming?,
@@ -505,7 +683,7 @@ internal object QQNotifications {
         val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         if (rawTitle.isEmpty() || rawTitle in summaryTitles) return null
         if (source.contentIntent == null) return null
-        if (source.flags and Notification.FLAG_GROUP_SUMMARY != 0) return null
+        if (isSummary(source)) return null
         val channel = source.channelId
         if (channel != null && channel != CHANNEL && channel != GROUP_CHANNEL) return null
 
@@ -538,13 +716,19 @@ internal object QQNotifications {
         // A message we sent ourselves comes back with the "我" sender prefix. It must not borrow the
         // peer's picture, and it must not be added twice: the reply path already put it in the list.
         val selfAuthored = senderName == SELF_NAME
+        val senderIcon = if (selfAuthored) null else if (group) loadSenderIcon(module, peer.senderUin)
+            else icon ?: loadSenderIcon(module, peer.uin)
+        if (group) trace(module, "qq_sender_avatar", "sender=${peer.senderUin > 0} bitmap=${senderIcon != null}")
         val participant = if (selfAuthored) {
             self
         } else {
             Person.Builder()
                 .setName(senderName ?: conversation)
-                .apply { if (group && senderName != null) setKey("$talker#$senderName") else setKey(talker) }
-                .apply { icon?.let(::setIcon) }
+                .setKey(if (group) {
+                    val senderId = peer.senderUid ?: peer.senderUin.takeIf { it > 0 }?.toString() ?: senderName
+                    senderId?.let { "$talker#$it" } ?: talker
+                } else talker)
+                .apply { senderIcon?.let(::setIcon) }
                 .build()
         }
 
@@ -552,10 +736,9 @@ internal object QQNotifications {
         message.extras.putString(MESSAGE_ID, revision)
 
         val manager = context.getSystemService(NotificationManager::class.java) ?: return null
-        val previous = active(manager, tag, id)
+        val restored = conversationHistory(manager, key)
         val entries = synchronized(stateLock) {
-            val stored = history[talker]?.takeIf { it.revision == previous?.extras?.getString(REVISION) }
-            val old = normalize(stored?.messages ?: previous?.let(::messages).orEmpty())
+            val old = normalize(history[talker]?.messages ?: restored)
             val duplicate = old.any {
                 it.timestamp == message.timestamp && it.text == message.text &&
                     it.senderPerson?.key == message.senderPerson?.key
@@ -564,9 +747,9 @@ internal object QQNotifications {
                     it.senderPerson?.key == self.key && sameBubble(it, message)
                 } == true
                 )
-            val next = if (duplicate) old else mergeDuplicates((old + message).takeLast(settings.historyLimit))
-            history[talker] = History(revision, next)
-            if (history.size > 64) history.remove(history.keys.first())
+            val next = (if (duplicate) old else mergeDuplicates(old + message)).takeLast(settings.historyLimit)
+            remember(talker, History(revision, next))
+            trace(module, "qq_history", "previous=${old.size} bundled=${next.size} restored=${restored.size}")
             next
         }
 
@@ -616,8 +799,10 @@ internal object QQNotifications {
 
             // A shortcut failure must never cost the notification itself.
             runCatching {
+                val shortcutPerson = if (group && !selfAuthored) participant.toBuilder().setIcon(icon).build()
+                    else participant
                 addConversationShortcut(
-                    context, key, talker, chatType, peer.uin, conversation, participant, icon,
+                    context, key, talker, chatType, peer.uin, conversation, shortcutPerson, icon,
                 )
             }
         }.build().also {
@@ -757,8 +942,9 @@ internal object QQNotifications {
             return
         }
         if (intent.action == DISMISS) {
-            synchronized(stateLock) { history.remove(talker) }
-            synchronized(stateLock) { explicitCancellation.add(tag to id) }
+            synchronized(stateLock) {
+                if (history[talker]?.revision == revision) history.remove(talker)
+            }
             intent.getParcelableExtra("original", PendingIntent::class.java)?.send()
             return
         }
@@ -799,6 +985,7 @@ internal object QQNotifications {
         try {
             if (!settings.enabled) return
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val before = current(manager, tag, id, revision)
             val done = if (text == null) markRead(talker, chatType) else sendText(talker, chatType, text)
             if (!done && SystemClock.uptimeMillis() < deadline) {
                 retryScheduled = true
@@ -812,41 +999,48 @@ internal object QQNotifications {
                 trace(module, "action_failed", if (text == null) "read" else "reply")
                 return
             }
-            // Replying implies the conversation has been caught up on, so clear QQ's unread badge
-            // the same way the WeChat reply path does. A failure here must not lose the refresh.
-            if (text != null) runCatching { markRead(talker, chatType) }
-            if (text != null) {
-                echoTalker = talker
-                echoText = text
-                echoAt = SystemClock.uptimeMillis()
-            }
-            val latest = current(manager, tag, id, revision) ?: return
             if (text == null) {
-                synchronized(stateLock) { explicitCancellation.add(tag to id) }
-                manager.cancel(tag, id)
+                synchronized(stateLock) {
+                    if (history[talker]?.revision == revision) history.remove(talker)
+                }
+                if (current(manager, tag, id, revision) != null) {
+                    synchronized(stateLock) { explicitCancellation.add(tag to id) }
+                    manager.cancel(tag, id)
+                }
                 trace(module, "read_ok", "")
                 return
             }
-            val prior = synchronized(stateLock) {
-                history[talker]?.takeIf { it.revision == revision }?.messages ?: messages(latest)
+            echoTalker = talker
+            echoText = text
+            echoAt = SystemClock.uptimeMillis()
+            val next = synchronized(stateLock) {
+                val stored = history[talker]
+                // A reply from an older card still belongs to this chat. Keep any messages received since.
+                val prior = stored?.messages ?: before?.let(::messages).orEmpty()
+                val next = appendReply(prior, text, clearReceived = stored == null || stored.revision == revision)
+                remember(talker, History(stored?.revision ?: revision, next))
+                next
             }
-            val next = appendReply(prior, text)
+            runCatching { markRead(talker, chatType) }
+            val latest = current(manager, tag, id, revision) ?: return
+            if (synchronized(stateLock) { history[talker]?.revision != revision }) return
             val builder = Notification.Builder.recoverBuilder(context, latest.clone()).apply {
                 setOnlyAlertOnce(true)
                 setAutoCancel(true)
                 setStyle(
                     Notification.MessagingStyle(self).apply {
                         setGroupConversation(latest.extras?.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION) ?: false)
+                        latest.extras?.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
+                            ?.let(::setConversationTitle)
                         next.forEach(::addMessage)
                     }
                 )
                 setRemoteInputHistory(null)
             }
-            synchronized(stateLock) { history[talker] = History(revision, next) }
             val refreshed = builder.build()
             refreshed.extras.putString(REVISION, revision)
             refreshed.extras.putString(CONVERSATION, conversationId(talker))
-            manager.notify(id, refreshed)
+            manager.notify(tag, id, refreshed)
             trace(module, "reply_refresh_posted", "")
         } catch (error: Throwable) {
             module.log(Log.WARN, TAG, "QQ notification action failed", error)
@@ -902,6 +1096,18 @@ internal object QQNotifications {
     private fun current(manager: NotificationManager, tag: String?, id: Int, revision: String): Notification? =
         active(manager, tag, id)?.takeIf { it.extras?.getString(REVISION) == revision }
 
+    private fun conversationHistory(manager: NotificationManager, key: String): List<Notification.MessagingStyle.Message> =
+        manager.activeNotifications.asSequence()
+            .filter { it.notification.extras?.getString(CONVERSATION) == key }
+            .maxByOrNull { it.postTime }?.notification?.let(::messages).orEmpty()
+
+    /** Call with stateLock held. */
+    private fun remember(talker: String, value: History) {
+        history.remove(talker)
+        history[talker] = value
+        if (history.size > 64) history.remove(history.keys.first())
+    }
+
     /**
      * Older builds stored our own echoes under the peer's [Person], which made the bubble show the
      * other party's picture. Rewriting them to [self] keeps the neutral avatar and lets the merge
@@ -923,13 +1129,14 @@ internal object QQNotifications {
     private fun appendReply(
         previous: List<Notification.MessagingStyle.Message>,
         text: String,
+        clearReceived: Boolean,
     ): List<Notification.MessagingStyle.Message> {
         val base = normalize(previous)
-        val kept = if (settings.clearHistory) base.filter { it.senderPerson?.key == self.key } else base
+        val kept = if (clearReceived && settings.clearHistory) base.filter { it.senderPerson?.key == self.key } else base
         // No icon on purpose: SystemUI then falls back to its own default avatar, which is the
         // neutral grey one rather than the other party's picture.
         val message = Notification.MessagingStyle.Message(text, System.currentTimeMillis(), self)
-        return mergeDuplicates((kept + message).takeLast(settings.historyLimit))
+        return mergeDuplicates(kept + message).takeLast(settings.historyLimit)
     }
 
     /**
