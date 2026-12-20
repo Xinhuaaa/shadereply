@@ -135,7 +135,7 @@ internal object TestNotification {
             Notification.Builder.recoverBuilder(context, old).setStyle(style).setOnlyAlertOnce(true)
                 .setRemoteInputHistory(null)
         }
-        manager.notify(ID, builder.build())
+        manager.notify(ID, builder.useCompactViews().build())
         return true
     }
 }

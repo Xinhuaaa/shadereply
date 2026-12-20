@@ -498,10 +498,10 @@ internal object WeChatNotifications {
                     .setOnlyAlertOnce(true).setStyle(Notification.MessagingStyle(self).apply {
                         setGroupConversation(notification.extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION))
                         conversationTitle = notification.extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
-                        messages.forEach(::addMessage)
+                        addConversationMessages(messages)
                     })
                 if (current(manager, tag, id, revision) != null) {
-                    manager.notify(tag, id, builder.build())
+                    manager.notify(tag, id, builder.useCompactViews().build())
                     synchronized(stateLock) {
                         if (history[talker]?.revision == revision) history[talker] = History(revision, messages)
                     }
@@ -590,7 +590,7 @@ internal object WeChatNotifications {
             setStyle(Notification.MessagingStyle(self).apply {
                 setGroupConversation(group)
                 if (group) setConversationTitle(title)
-                entries.forEach(::addMessage)
+                addConversationMessages(entries)
             })
             icon?.let(::setLargeIcon)
             extras.putString(CONVERSATION, conversation)
@@ -617,7 +617,7 @@ internal object WeChatNotifications {
             }
             setActions(*actions.toTypedArray())
             addConversationShortcut(module, context, conversation, talker, title, group, participant, icon, config.bubbles)
-        }.build()
+        }.useCompactViews().build()
     }
 
     private fun Notification.Builder.addConversationShortcut(
@@ -837,14 +837,14 @@ internal object WeChatNotifications {
                     .setOnlyAlertOnce(true).setAutoCancel(true).setStyle(Notification.MessagingStyle(self).apply {
                         setGroupConversation(latest.extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION))
                         conversationTitle = latest.extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
-                        messages.forEach(::addMessage)
+                        addConversationMessages(messages)
                     })
                 builder.setRemoteInputHistory(null)
                 if (afterRead == null && latest.group == null && latest.bubbleMetadata == null) {
                     builder.setGroup("shadereply.replied").setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
                 }
                 remember(talker, History(latestRevision, messages))
-                manager.notify(tag, id, builder.build())
+                manager.notify(tag, id, builder.useCompactViews().build())
                 NotificationDiagnostics.record(module, revision, "reply_refresh_posted",
                     "count=${messages.size} attachments=${messages.count { it.dataUri != null }}")
             }

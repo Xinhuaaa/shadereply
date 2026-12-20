@@ -758,7 +758,7 @@ internal object QQNotifications {
                 Notification.MessagingStyle(self).apply {
                     setGroupConversation(group)
                     if (group) setConversationTitle(conversation)
-                    entries.forEach(::addMessage)
+                    addConversationMessages(entries)
                 }
             )
             icon?.let(::setLargeIcon)
@@ -805,7 +805,7 @@ internal object QQNotifications {
                     context, key, talker, chatType, peer.uin, conversation, shortcutPerson, icon,
                 )
             }
-        }.build().also {
+        }.useCompactViews().build().also {
             // Builder.extras is a deprecated compatibility field that build() overwrites from
             // mUserExtras, so the extras are written into the finished Notification instead.
             it.extras.putString(CONVERSATION, key)
@@ -1032,12 +1032,12 @@ internal object QQNotifications {
                         setGroupConversation(latest.extras?.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION) ?: false)
                         latest.extras?.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
                             ?.let(::setConversationTitle)
-                        next.forEach(::addMessage)
+                        addConversationMessages(next)
                     }
                 )
                 setRemoteInputHistory(null)
             }
-            val refreshed = builder.build()
+            val refreshed = builder.useCompactViews().build()
             refreshed.extras.putString(REVISION, revision)
             refreshed.extras.putString(CONVERSATION, conversationId(talker))
             manager.notify(tag, id, refreshed)
