@@ -4,12 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
- * QQ notification settings. Mirrors [WeChatConfig] for the options QQ can actually honour.
- *
- * The WeChat-only switches are intentionally absent: QQ has no sticker cache to wait for and no
- * WeChat voice-to-text service, so `wait_sticker` / `voice_text` would be dead toggles. Image
- * preview is the same story — QQ already ships `android.largeIcon` (the conversation avatar), but
- * there is no image-message preview implementation yet.
+ * QQ notification settings. Media previews use the files cached by QQ.
  *
  * [historyLimit] is QQ-only: the conversation notification keeps the last N messages, and QQ users
  * tend to want a different depth than WeChat's fixed seven.
@@ -20,6 +15,7 @@ internal data class QQConfig(
     val hideRead: Boolean = false,
     val clearHistory: Boolean = false,
     val historyLimit: Int = HISTORY_DEFAULT,
+    val mediaPreview: Boolean = true,
 ) {
     fun saveLocal(context: Context): Boolean = save(local(context))
 
@@ -29,6 +25,7 @@ internal data class QQConfig(
         .putBoolean("hide_read", hideRead)
         .putBoolean("clear_history", clearHistory)
         .putInt("history_limit", historyLimit)
+        .putBoolean("media_preview", mediaPreview)
         .commit()
 
     companion object {
@@ -52,6 +49,7 @@ internal data class QQConfig(
             prefs.getBoolean("clear_history", defaults.clearHistory),
             prefs.getInt("history_limit", defaults.historyLimit)
                 .takeIf { it in HISTORY_OPTIONS } ?: defaults.historyLimit,
+            prefs.getBoolean("media_preview", defaults.mediaPreview),
         )
     }
 }

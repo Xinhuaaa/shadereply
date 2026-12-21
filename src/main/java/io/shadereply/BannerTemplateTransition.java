@@ -19,6 +19,7 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
+import android.os.Parcelable;
 import android.text.Layout;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -97,8 +98,9 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
         density = card.getResources().getDisplayMetrics().density;
 
         Bundle extras = notification.extras;
-        Bundle[] messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle.class);
-        Bundle latest = messages == null || messages.length == 0 ? null : messages[messages.length - 1];
+        Parcelable[] messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable.class);
+        Bundle latest = messages != null && messages.length > 0 && messages[messages.length - 1] instanceof Bundle entry
+                ? entry : null;
         CharSequence body = latest == null ? null : latest.getCharSequence("text");
         Person sender = latest == null ? null : latest.getParcelable("sender_person", Person.class);
 
@@ -419,7 +421,11 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
     }
 
     private Anchor anchor(TextView view, int height) {
-        Rect rect = bounds(view);
+        return anchor(card, view, height);
+    }
+
+    private static Anchor anchor(View card, TextView view, int height) {
+        Rect rect = bounds(card, view);
         if (rect == null || view.getWidth() == 0 || view.getHeight() == 0 || view.getBaseline() < 0) return null;
         float baseline = rect.top + view.getBaseline();
         int left = rect.left + view.getCompoundPaddingLeft();
@@ -501,6 +507,10 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
     }
 
     private Rect bounds(View view) {
+        return bounds(card, view);
+    }
+
+    private static Rect bounds(View card, View view) {
         if (view == null) return null;
         int left = 0, top = 0;
         for (View node = view; node != card; ) {
@@ -634,7 +644,25 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
 
     private record Anchor(float left, float baseline, float width, float size, int color) {}
 
-    private static final class Track {
+    // The shade uses the same text rendering, but its clock and coordinates belong to SystemUI.
+    static Track senderTrack(View card, TextView compact, TextView expanded) {
+        if (compact == null || expanded == null || compact == expanded) return null;
+        CharSequence from = text(compact), to = text(expanded);
+        if (TextUtils.isEmpty(from) || TextUtils.isEmpty(to)) return null;
+        String name = to.toString().strip();
+        if (name.isEmpty()) return null;
+        char colon = 0;
+        if (!name.equals(from.toString().strip())) {
+            colon = senderColon(from, name);
+            if (colon == 0) return null;
+        }
+        Anchor start = anchor(card, compact, card.getHeight());
+        Anchor end = anchor(card, expanded, card.getHeight());
+        if (start == null || end == null) return null;
+        return new Track(name, name, start, end, compact, expanded, colon, (char) 0);
+    }
+
+    static final class Track {
         private final CharSequence value, compactValue;
         private final Anchor compact, expanded;
         private final Alpha compactAlpha, expandedAlpha;
@@ -655,9 +683,8 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
                 this.compactValue = TextUtils.stringOrSpannedString(compactValue);
             } else {
                 colon = new ColonFade(compactColon != 0, expandedColon != 0);
-                SpannableString name = new SpannableString(value.toString() + separator);
-                name.setSpan(colon, value.length(), name.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                this.value = this.compactValue = name;
+                this.value = senderText(value, separator, expandedColon, colon);
+                this.compactValue = senderText(value, separator, compactColon, colon);
             }
             this.compact = compact;
             this.expanded = expanded;
@@ -682,6 +709,9 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
             float scale = Math.max(0.01f, lerp(compact.size, expanded.size, progress) / baseSize);
             int width = Math.max(1, Math.round(lerp(compact.width, expanded.width, horizontal) / scale));
             int lines = progress == 0f ? 1 : expandedLines;
+            if (colon != null) {
+                colon.opacity = lerp(colon.compact, colon.expanded, smooth(progress / 0.32f));
+            }
             CharSequence displayed = progress == 0f ? compactValue : value;
             if (layout == null || width != layoutWidth || lines != layoutLines || displayed != layoutValue) {
                 layout = StaticLayout.Builder.obtain(displayed, 0, displayed.length(), paint, width)
@@ -695,7 +725,6 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
                 layoutValue = displayed;
             }
             paint.setColor(color);
-            if (colon != null) colon.opacity = lerp(colon.compact, colon.expanded, smooth(progress / 0.32f));
             int saved = canvas.save();
             canvas.translate(x, baseline);
             canvas.scale(scale, scale);
@@ -715,6 +744,13 @@ final class BannerTemplateTransition extends Drawable implements View.OnAttachSt
             compactAlpha.restore();
             expandedAlpha.restore();
         }
+    }
+
+    private static CharSequence senderText(CharSequence value, char separator, char visible, ColonFade colon) {
+        if (visible == 0) return TextUtils.stringOrSpannedString(value);
+        SpannableString text = new SpannableString(value.toString() + separator);
+        text.setSpan(colon, value.length(), text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return text;
     }
 
     private static final class ColonFade extends CharacterStyle {

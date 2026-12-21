@@ -365,7 +365,7 @@ internal object WeChatNotifications {
         module: XposedModule, context: Context, config: WeChatConfig,
         incoming: Incoming, tag: String?, id: Int, posted: Notification,
     ) {
-        val messageId = messages(posted).lastOrNull()?.extras?.getString(MESSAGE_ID)
+        val messageId = posted.conversationMessages().lastOrNull()?.extras?.getString(MESSAGE_ID)
         fun diagnostic(stage: String, detail: String) = NotificationDiagnostics.record(
             module, messageId ?: NotificationDiagnostics.revision(posted), stage, "type=${incoming.type} $detail",
         )
@@ -443,7 +443,7 @@ internal object WeChatNotifications {
             history[talker]?.messages?.any { it.extras.getString(MESSAGE_ID) == messageId } == true
         }
         if (!cached && (notification == null || notification.extras.getString(CONVERSATION) != conversationId(talker) ||
-            messages(notification).none { it.extras.getString(MESSAGE_ID) == messageId })) {
+            notification.conversationMessages().none { it.extras.getString(MESSAGE_ID) == messageId })) {
             NotificationDiagnostics.record(module, messageId, "voice_skipped", "reason=notification_changed")
             return
         }
@@ -490,18 +490,13 @@ internal object WeChatNotifications {
                 if (notification.extras.getString(CONVERSATION) != conversationId(talker))
                     return@runCatching skipped("row_replaced")
                 val revision = notification.extras.getString(REVISION) ?: return@runCatching skipped("revision_missing")
-                val messages = messages(notification).toMutableList()
+                val messages = notification.conversationMessages().toMutableList()
                 val index = messages.indexOfFirst { it.extras.getString(MESSAGE_ID) == messageId }
                 if (index < 0) return@runCatching skipped("message_missing")
                 messages[index] = update(messages[index])
-                val builder = Notification.Builder.recoverBuilder(context, notification.clone())
-                    .setOnlyAlertOnce(true).setStyle(Notification.MessagingStyle(self).apply {
-                        setGroupConversation(notification.extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION))
-                        conversationTitle = notification.extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
-                        addConversationMessages(messages)
-                    })
+                val builder = notification.conversationBuilder(context, self, messages).setOnlyAlertOnce(true)
                 if (current(manager, tag, id, revision) != null) {
-                    manager.notify(tag, id, builder.useCompactViews().build())
+                    manager.notify(tag, id, builder.buildConversation(context))
                     synchronized(stateLock) {
                         if (history[talker]?.revision == revision) history[talker] = History(revision, messages)
                     }
@@ -574,7 +569,7 @@ internal object WeChatNotifications {
                     stored.messages.takeLast(config.historyLimit)
                 previousForChat == null -> emptyList()
                 stored != null && stored.revision == previousForChat.extras.getString(REVISION) -> stored.messages
-                else -> messages(previousForChat)
+                else -> previousForChat.conversationMessages()
             }
             val newest = old.lastOrNull()
             val duplicate = newest?.timestamp == message.timestamp && newest.text == message.text &&
@@ -586,12 +581,7 @@ internal object WeChatNotifications {
             remember(talker, History(revision, messages))
             messages
         }
-        return Notification.Builder.recoverBuilder(context, source.clone()).apply {
-            setStyle(Notification.MessagingStyle(self).apply {
-                setGroupConversation(group)
-                if (group) setConversationTitle(title)
-                addConversationMessages(entries)
-            })
+        return source.conversationBuilder(context, self, entries, group, title).apply {
             icon?.let(::setLargeIcon)
             extras.putString(CONVERSATION, conversation)
             extras.putString(REVISION, revision)
@@ -617,7 +607,7 @@ internal object WeChatNotifications {
             }
             setActions(*actions.toTypedArray())
             addConversationShortcut(module, context, conversation, talker, title, group, participant, icon, config.bubbles)
-        }.useCompactViews().build()
+        }.buildConversation(context)
     }
 
     private fun Notification.Builder.addConversationShortcut(
@@ -804,7 +794,7 @@ internal object WeChatNotifications {
             } else {
                 val config = settings
                 val prior = cached?.takeIf { it.revision == latestRevision }?.messages
-                    ?: beforeSend?.let(::messages).orEmpty()
+                    ?: beforeSend?.conversationMessages().orEmpty()
                 val messages = appendReply(prior, text, config)
                 if (!config.closeAfterReply && current(manager, tag, id, latestRevision) != null) {
                     markAfterReply(talker)
@@ -833,18 +823,14 @@ internal object WeChatNotifications {
                     return
                 }
                 val latest = afterRead ?: beforeSend
-                val builder = Notification.Builder.recoverBuilder(context, latest.clone())
-                    .setOnlyAlertOnce(true).setAutoCancel(true).setStyle(Notification.MessagingStyle(self).apply {
-                        setGroupConversation(latest.extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION))
-                        conversationTitle = latest.extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
-                        addConversationMessages(messages)
-                    })
+                val builder = latest.conversationBuilder(context, self, messages)
+                    .setOnlyAlertOnce(true).setAutoCancel(true)
                 builder.setRemoteInputHistory(null)
                 if (afterRead == null && latest.group == null && latest.bubbleMetadata == null) {
                     builder.setGroup("shadereply.replied").setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
                 }
                 remember(talker, History(latestRevision, messages))
-                manager.notify(tag, id, builder.useCompactViews().build())
+                manager.notify(tag, id, builder.buildConversation(context))
                 NotificationDiagnostics.record(module, revision, "reply_refresh_posted",
                     "count=${messages.size} attachments=${messages.count { it.dataUri != null }}")
             }
@@ -917,20 +903,6 @@ internal object WeChatNotifications {
         return (kept + Notification.MessagingStyle.Message(text, System.currentTimeMillis(), self))
             .takeLast(if (config.closeAfterReply) config.historyLimit else WeChatConfig.DEFAULT_HISTORY_LIMIT)
     }
-
-    private fun messages(notification: Notification): List<Notification.MessagingStyle.Message> =
-        notification.extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle::class.java)
-            .orEmpty().mapNotNull { item ->
-                val text = item.getCharSequence("text") ?: return@mapNotNull null
-                Notification.MessagingStyle.Message(
-                    text, item.getLong("time"), item.getParcelable("sender_person", Person::class.java),
-                ).apply {
-                    val mime = item.getString("type")
-                    val uri = item.getParcelable("uri", Uri::class.java)
-                    if (mime != null && uri != null) setData(mime, uri)
-                    item.getBundle("extras")?.let(extras::putAll)
-                }
-            }
 
     private fun actionIntent(
         context: Context, action: String, talker: String, tag: String?, id: Int, revision: String,

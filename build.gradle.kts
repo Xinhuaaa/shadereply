@@ -43,8 +43,8 @@ android {
         applicationId = "io.shadereply"
         minSdk = 34
         targetSdk = 37
-        versionCode = 91
-        versionName = "0.1.90"
+        versionCode = 92
+        versionName = "0.1.91"
     }
     providers.gradleProperty("shadereplyDebugKeystore").orNull?.let { path ->
         signingConfigs.getByName("debug").storeFile = file(path)
@@ -70,4 +70,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("io.github.suqi8.coui.kmp:coui-ui")
     implementation("io.github.suqi8.coui.kmp:coui-preference")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.15.1")
 }

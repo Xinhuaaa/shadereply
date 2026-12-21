@@ -25,7 +25,6 @@ import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Icon
 import android.net.Uri
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
@@ -79,6 +78,7 @@ internal object QQNotifications {
     const val SHORTCUT_ICON_VERSION = ACTION + "ICON_VERSION"
     const val REVISION = NotificationDiagnostics.REVISION
     const val MESSAGE_ID = NotificationDiagnostics.MESSAGE_ID
+    private const val MEDIA_KEY = ACTION + "QQ_MEDIA_KEY"
 
     // Reflection targets.
     private const val API_IMPL = "com.tencent.qqnt.notification.api.impl.QQNotificationApiImpl"
@@ -159,6 +159,7 @@ internal object QQNotifications {
         val captured: Long,
         val senderUin: Long = 0L,
         val senderUid: String? = null,
+        val ref: QQMessageRef,
     )
 
     private data class History(val revision: String, val messages: List<Notification.MessagingStyle.Message>)
@@ -427,6 +428,7 @@ internal object QQNotifications {
     // ------------------------------------------------------------- capture
 
     private fun capture(builder: Any?) {
+        current.remove()
         if (builder == null) return
         val loader = builder.javaClass.classLoader
         val contactType = runCatching { Class.forName(RCI, false, loader) }.getOrNull()
@@ -452,7 +454,7 @@ internal object QQNotifications {
     private fun readContact(contact: Any): Incoming? {
         val fields = listOf(
             "peerUid", "peerUin", "chatType", "peerName", "remark", "sendNickName", "sendMemberName",
-            "unreadCnt", "senderUin", "senderUid",
+            "unreadCnt", "senderUin", "senderUid", "msgId", "msgSeq", "msgTime",
         ).mapNotNull { runCatching { contact.javaClass.getField(it) }.getOrNull() }
         val values = fields.associate { field ->
             field.name to runCatching { field.get(contact) }.getOrNull()
@@ -475,6 +477,11 @@ internal object QQNotifications {
             captured = SystemClock.uptimeMillis(),
             senderUin = (values["senderUin"] as? Number)?.toLong() ?: 0L,
             senderUid = (values["senderUid"] as? String)?.takeIf(String::isNotBlank),
+            ref = QQMessageRef(
+                (values["msgId"] as? Number)?.toLong() ?: 0L,
+                (values["msgSeq"] as? Number)?.toLong() ?: 0L,
+                (values["msgTime"] as? Number)?.toLong() ?: 0L,
+            ),
         )
     }
 
@@ -500,6 +507,12 @@ internal object QQNotifications {
                 captured = SystemClock.uptimeMillis(),
                 senderUin = (read(info, "getSenderUin") as? Number)?.toLong() ?: 0L,
                 senderUid = (read(info, "getSenderUid") as? String)?.takeIf(String::isNotBlank),
+                ref = QQMessageRef(
+                    (read(info, "getMsgUniqueId") as? Number)?.toLong() ?: 0L,
+                    (read(info, "getMsgSeq") as? Number)?.toLong() ?: 0L,
+                    (read(info, "getMsgTime") as? Number)?.toLong() ?: 0L,
+                    uniqueId = true,
+                ),
             )
         )
     }
@@ -548,7 +561,14 @@ internal object QQNotifications {
                                 ) {
                                     false
                                 } else {
-                                    clickTargets[result] = target.copy(incoming = contact)
+                                    // The MsgNotifyItem processor can carry a synthetic recent contact.
+                                    val click = target.incoming.ref
+                                    val ref = when {
+                                        !click.available -> contact.ref
+                                        click.id != 0L && click.id == contact.ref.id -> contact.ref
+                                        else -> click
+                                    }
+                                    clickTargets[result] = target.copy(incoming = contact.copy(ref = ref))
                                     true
                                 }
                             }
@@ -652,16 +672,26 @@ internal object QQNotifications {
             sender = null,
             unread = 0L,
             captured = SystemClock.uptimeMillis(),
+            ref = QQMessageRef(
+                click.getLongExtra("key_msg_id", 0L),
+                click.getLongExtra("key_msg_seq", 0L),
+                click.getLongExtra("key_msg_time", 0L),
+                uniqueId = true,
+            ),
         )
+    }
+
+    private fun appRuntime(classLoader: ClassLoader): Any? {
+        val mobileQQ = Class.forName(MOBILE_QQ, false, classLoader)
+        val app = mobileQQ.getField("sMobileQQ").get(null) ?: return null
+        return mobileQQ.getMethod("peekAppRuntime").invoke(app)
     }
 
     private fun loadSenderIcon(module: XposedModule, uin: Long): Icon? {
         if (uin <= 0) return null
         val classLoader = loader ?: return null
         return runCatching {
-            val mobileQQ = Class.forName(MOBILE_QQ, false, classLoader)
-            val app = mobileQQ.getField("sMobileQQ").get(null) ?: return null
-            val runtime = mobileQQ.getMethod("peekAppRuntime").invoke(app) ?: return null
+            val runtime = appRuntime(classLoader) ?: return null
             val qq = Class.forName(APP_INTERFACE, false, classLoader)
             if (!qq.isInstance(runtime)) return null
             val bitmap = qq.getMethod("getFaceBitmap", String::class.java, Boolean::class.javaPrimitiveType)
@@ -681,6 +711,7 @@ internal object QQNotifications {
         val extras = source.extras ?: return null
         val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val rawText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        if (source.visibility == Notification.VISIBILITY_SECRET || rawText.isBlank()) return null
         if (rawTitle.isEmpty() || rawTitle in summaryTitles) return null
         if (source.contentIntent == null) return null
         if (isSummary(source)) return null
@@ -703,6 +734,10 @@ internal object QQNotifications {
         val selfEcho = !group && prefix?.groupValues?.get(1)?.trim() == SELF_NAME
         val sender = if (group || selfEcho) prefix else null
         val messageText = sender?.groupValues?.get(2) ?: rawText
+        if (QQMedia.hidden(messageText)) {
+            synchronized(stateLock) { history.remove(peer.talker) }
+            return null
+        }
         val senderName = peer.sender ?: sender?.groupValues?.get(1)
 
         val talker = peer.talker
@@ -734,13 +769,21 @@ internal object QQNotifications {
 
         val message = Notification.MessagingStyle.Message(messageText, whenPosted, participant)
         message.extras.putString(MESSAGE_ID, revision)
+        val media = settings.mediaPreview && !selfAuthored && peer.ref.available &&
+            (chatType == CHAT_TYPE_PRIVATE || group) && QQMedia.canPreview(messageText)
+        // Two consecutive pictures can have the same timestamp, sender and placeholder text.
+        val mediaKey = if (media) {
+            conversationId("$chatType/$talker/${peer.ref.identity}").also { message.extras.putString(MEDIA_KEY, it) }
+        } else null
 
         val manager = context.getSystemService(NotificationManager::class.java) ?: return null
         val restored = conversationHistory(manager, key)
         val entries = synchronized(stateLock) {
-            val old = normalize(history[talker]?.messages ?: restored)
+            val previous = normalize(history[talker]?.messages ?: restored)
+            val old = if (settings.mediaPreview) previous else previous.map { it.withoutQQPreview() }
             val duplicate = old.any {
-                it.timestamp == message.timestamp && it.text == message.text &&
+                if (mediaKey != null) it.extras.getString(MEDIA_KEY) == mediaKey
+                else it.timestamp == message.timestamp && it.text == message.text &&
                     it.senderPerson?.key == message.senderPerson?.key
             } || (
                 selfAuthored && old.lastOrNull()?.let {
@@ -753,14 +796,7 @@ internal object QQNotifications {
             next
         }
 
-        return Notification.Builder.recoverBuilder(context, source.clone()).apply {
-            setStyle(
-                Notification.MessagingStyle(self).apply {
-                    setGroupConversation(group)
-                    if (group) setConversationTitle(conversation)
-                    addConversationMessages(entries)
-                }
-            )
+        return source.conversationBuilder(context, self, entries, group, conversation).apply {
             icon?.let(::setLargeIcon)
             // QQ puts "(N条新消息)" in the title, which the conversation name strips. Surface it as
             // the card's sub text instead of letting the information disappear.
@@ -805,11 +841,67 @@ internal object QQNotifications {
                     context, key, talker, chatType, peer.uin, conversation, shortcutPerson, icon,
                 )
             }
-        }.useCompactViews().build().also {
+        }.buildConversation(context).also {
             // Builder.extras is a deprecated compatibility field that build() overwrites from
             // mUserExtras, so the extras are written into the finished Notification instead.
             it.extras.putString(CONVERSATION, key)
             it.extras.putString(REVISION, revision)
+            if (mediaKey != null) {
+                val pending = entries.lastOrNull { entry ->
+                    entry.extras.getString(MEDIA_KEY) == mediaKey && entry.dataUri == null
+                }
+                pending?.extras?.getString(MESSAGE_ID)?.let { messageId ->
+                    runCatching { addMediaPreview(module, context, peer, tag, id, messageId) }
+                        .onFailure { error -> trace(module, "qq_media_setup_failed", NotificationDiagnostics.errorType(error)) }
+                }
+            }
+        }
+    }
+
+    private fun addMediaPreview(
+        module: XposedModule, context: Context, peer: Incoming, tag: String?, id: Int, messageId: String,
+    ) {
+        val host = context.applicationContext ?: context
+        val classLoader = loader ?: host.classLoader
+        fun pending(): Boolean = settings.enabled && settings.mediaPreview && synchronized(stateLock) {
+            history[peer.talker]?.messages?.any {
+                it.extras.getString(MESSAGE_ID) == messageId && it.dataUri == null
+            } == true
+        }
+        fun report(stage: String, detail: String) = NotificationDiagnostics.record(module, messageId, stage, detail)
+        report("qq_media_lookup", "id=${peer.ref.id != 0L} seq=${peer.ref.seq > 0}")
+        QQMedia.resolve(host, classLoader, { appRuntime(classLoader) }, peer.talker, peer.chatType,
+            peer.senderUid, peer.ref, ::pending, ::report) { mime, uri ->
+            val talker = peer.talker
+            val key = conversationId(talker)
+            // A cache hit may beat QQ's queued notify(). Wait briefly for the matching active card.
+            fun refresh(attempt: Int) {
+                if (!pending()) return
+                runCatching {
+                    val saved = synchronized(stateLock) { history[talker] } ?: return
+                    val manager = host.getSystemService(NotificationManager::class.java) ?: return
+                    val card = current(manager, tag, id, saved.revision)
+                    if (card == null || !card.matchesQQHistory(key, saved.revision, saved.messages)) {
+                        if (attempt < 4) main.postDelayed({ refresh(attempt + 1) }, 100L shl attempt)
+                        else report("qq_media_skipped", "reason=row_missing")
+                        return
+                    }
+                    val updated = saved.messages.withQQPreview(messageId, mime, uri) ?: return
+                    val refreshed = card.conversationBuilder(host, self, updated)
+                        .setOnlyAlertOnce(true).buildConversation(host)
+                    if (!active(manager, tag, id).matchesQQHistory(key, saved.revision, saved.messages) || !pending()) return
+                    synchronized(stateLock) {
+                        if (history[talker] !== saved) {
+                            if (attempt < 4) main.postDelayed({ refresh(attempt + 1) }, 100)
+                            return
+                        }
+                        manager.notify(tag, id, refreshed)
+                        history[talker] = saved.copy(messages = updated)
+                    }
+                    report("qq_media_posted", "count=${updated.size}")
+                }.onFailure { report("qq_media_update_failed", "error=${NotificationDiagnostics.errorType(it)}") }
+            }
+            main.post { refresh(0) }
         }
     }
 
@@ -1016,7 +1108,7 @@ internal object QQNotifications {
             val next = synchronized(stateLock) {
                 val stored = history[talker]
                 // A reply from an older card still belongs to this chat. Keep any messages received since.
-                val prior = stored?.messages ?: before?.let(::messages).orEmpty()
+                val prior = stored?.messages ?: before?.conversationMessages().orEmpty()
                 val next = appendReply(prior, text, clearReceived = stored == null || stored.revision == revision)
                 remember(talker, History(stored?.revision ?: revision, next))
                 next
@@ -1024,20 +1116,12 @@ internal object QQNotifications {
             runCatching { markRead(talker, chatType) }
             val latest = current(manager, tag, id, revision) ?: return
             if (synchronized(stateLock) { history[talker]?.revision != revision }) return
-            val builder = Notification.Builder.recoverBuilder(context, latest.clone()).apply {
+            val builder = latest.conversationBuilder(context, self, next).apply {
                 setOnlyAlertOnce(true)
                 setAutoCancel(true)
-                setStyle(
-                    Notification.MessagingStyle(self).apply {
-                        setGroupConversation(latest.extras?.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION) ?: false)
-                        latest.extras?.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
-                            ?.let(::setConversationTitle)
-                        addConversationMessages(next)
-                    }
-                )
                 setRemoteInputHistory(null)
             }
-            val refreshed = builder.useCompactViews().build()
+            val refreshed = builder.buildConversation(context)
             refreshed.extras.putString(REVISION, revision)
             refreshed.extras.putString(CONVERSATION, conversationId(talker))
             manager.notify(tag, id, refreshed)
@@ -1099,7 +1183,7 @@ internal object QQNotifications {
     private fun conversationHistory(manager: NotificationManager, key: String): List<Notification.MessagingStyle.Message> =
         manager.activeNotifications.asSequence()
             .filter { it.notification.extras?.getString(CONVERSATION) == key }
-            .maxByOrNull { it.postTime }?.notification?.let(::messages).orEmpty()
+            .maxByOrNull { it.postTime }?.notification?.conversationMessages().orEmpty()
 
     /** Call with stateLock held. */
     private fun remember(talker: String, value: History) {
@@ -1120,6 +1204,7 @@ internal object QQNotifications {
         if (person?.name?.toString() == SELF_NAME && person.key != self.key) {
             Notification.MessagingStyle.Message(message.text, message.timestamp, self).also { copy ->
                 message.extras?.let { copy.extras.putAll(it) }
+                if (message.dataUri != null) copy.setData(message.dataMimeType, message.dataUri)
             }
         } else {
             message
@@ -1131,7 +1216,9 @@ internal object QQNotifications {
         text: String,
         clearReceived: Boolean,
     ): List<Notification.MessagingStyle.Message> {
-        val base = normalize(previous)
+        val base = normalize(previous).let { messages ->
+            if (settings.mediaPreview) messages else messages.map { it.withoutQQPreview() }
+        }
         val kept = if (clearReceived && settings.clearHistory) base.filter { it.senderPerson?.key == self.key } else base
         // No icon on purpose: SystemUI then falls back to its own default avatar, which is the
         // neutral grey one rather than the other party's picture.
@@ -1219,15 +1306,6 @@ internal object QQNotifications {
         val firstLine = sent.substringBefore('\n').trim()
         return body.isNotEmpty() && (body == sent || body == firstLine)
     }
-
-    private fun messages(notification: Notification): List<Notification.MessagingStyle.Message> =
-        notification.extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle::class.java)
-            .orEmpty().mapNotNull { item ->
-                val text = item.getCharSequence("text") ?: return@mapNotNull null
-                Notification.MessagingStyle.Message(
-                    text, item.getLong("time"), item.getParcelable("sender_person", Person::class.java),
-                ).apply { item.getBundle("extras")?.let(extras::putAll) }
-            }
 
     private fun actionIntent(
         context: Context,

@@ -125,17 +125,12 @@ internal object TestNotification {
         } else {
             val old = manager.activeNotifications.firstOrNull { it.id == ID && it.tag == null }?.notification
                 ?: return false
-            val style = Notification.MessagingStyle(self)
-            old.extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle::class.java)
-                .orEmpty().takeLast(6).forEach { message ->
-                    val text = message.getCharSequence("text") ?: return@forEach
-                    style.addMessage(text, message.getLong("time"), message.getParcelable("sender_person", Person::class.java))
-                }
-            style.addMessage(Notification.MessagingStyle.Message(reply, System.currentTimeMillis(), null as Person?))
-            Notification.Builder.recoverBuilder(context, old).setStyle(style).setOnlyAlertOnce(true)
+            val message = Notification.MessagingStyle.Message(reply, System.currentTimeMillis(), null as Person?)
+            old.conversationBuilder(context, self, old.conversationMessages().takeLast(6) + message)
+                .setOnlyAlertOnce(true)
                 .setRemoteInputHistory(null)
         }
-        manager.notify(ID, builder.useCompactViews().build())
+        manager.notify(ID, builder.buildConversation(context))
         return true
     }
 }

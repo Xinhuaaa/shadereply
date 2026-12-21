@@ -518,6 +518,12 @@ class GestureSettingsActivity : ComponentActivity() {
             )
             RowDivider()
             SwitchPreference(
+                title = "图片和表情包预览", checked = qq.mediaPreview, enabled = qq.enabled,
+                summary = "在通知中显示 QQ 已缓存的图片和表情包。闪照和隐藏内容的消息跳过预览。",
+                onCheckedChange = { updateQQ(qq.copy(mediaPreview = it)) },
+            )
+            RowDivider()
+            SwitchPreference(
                 title = "回复后清空收到的消息", checked = qq.clearHistory, enabled = qq.enabled,
                 onCheckedChange = { updateQQ(qq.copy(clearHistory = it)) },
             )

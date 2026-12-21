@@ -2,19 +2,17 @@ package io.shadereply
 
 import android.content.Context
 import android.database.Cursor
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.SystemClock
+import io.shadereply.MediaPreview.MAX_INPUT
+import io.shadereply.MediaPreview.mime
 import org.luckypray.dexkit.DexKitBridge
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.File
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
 import java.util.concurrent.Executors
-import java.util.UUID
 
 // Media lookup signatures adapted from SymonChu/WeKite, GPL-3.0.
 internal class WeChatMedia(dex: DexKitBridge, loader: ClassLoader, private val report: (String, Throwable) -> Unit) {
@@ -92,7 +90,10 @@ internal class WeChatMedia(dex: DexKitBridge, loader: ClassLoader, private val r
                 if (decoded != null) {
                     val (mime, payload) = decoded
                     diagnostic("media_decoded", "format=$mime bytes=${payload.size}")
-                    runCatching { storePreview(context, mime, payload, callback) }
+                    runCatching {
+                        val provider = fileProvider ?: error("WeChat attachment provider unavailable")
+                        callback(mime, MediaPreview.store(context, provider, mime, payload))
+                    }
                         .onFailure { warning("media_uri_failed", "error=${NotificationDiagnostics.errorType(it)}") }
                     return@execute
                 }
@@ -109,29 +110,7 @@ internal class WeChatMedia(dex: DexKitBridge, loader: ClassLoader, private val r
         }
     }
 
-    private fun storePreview(context: Context, mime: String, bytes: ByteArray, callback: (String, Uri) -> Unit) {
-        val provider = fileProvider ?: error("WeChat attachment provider unavailable")
-        val folder = File(context.cacheDir, "shadereply-previews").apply { mkdirs() }
-        val extension = if (mime == "image/jpeg") "jpg" else mime.substringAfter('/')
-        val uri = synchronized(previewLock) {
-            val now = System.currentTimeMillis()
-            folder.listFiles().orEmpty().sortedByDescending(File::lastModified).forEachIndexed { index, file ->
-                if (index >= 127 || now - file.lastModified() > 86_400_000L) file.delete()
-            }
-            val file = File(folder, "${UUID.randomUUID()}.$extension")
-            file.writeBytes(bytes)
-            try {
-                provider.invoke(null, context, "com.tencent.mm.external.fileprovider", file) as Uri
-            } catch (failure: ReflectiveOperationException) {
-                file.delete()
-                throw failure
-            }
-        }
-        callback(mime, uri)
-    }
-
     private fun decode(raw: ByteArray, isSticker: Boolean): Pair<String, ByteArray>? {
-        val limit = WeChatPreviewProvider.MAX_BYTES
         val bytes = if (mime(raw) == null) {
             val gif = if (isSticker) runCatching {
                 decoder?.getMethod("nativeWxamToGif", ByteArray::class.java)?.invoke(null, raw) as? ByteArray
@@ -141,23 +120,7 @@ internal class WeChatMedia(dex: DexKitBridge, loader: ClassLoader, private val r
                     Int::class.javaPrimitiveType)?.invoke(null, raw, 0, 5) as? ByteArray
             }.getOrNull() ?: return null
         } else raw
-        val type = mime(bytes) ?: return null
-        // GIF and WebP can carry animation. Keep the encoded frames in the file-backed preview.
-        if (isSticker && type in ANIMATED_FORMATS && bytes.size <= MAX_INPUT) return type to bytes
-        if (bytes.size <= limit) return type to bytes
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 720) sample *= 2
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
-            BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
-        try {
-            val out = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, 72, out)
-            return out.toByteArray().takeIf { it.size <= limit }?.let { "image/webp" to it }
-        } finally {
-            bitmap.recycle()
-        }
+        return MediaPreview.encode(bytes, keepAnimation = isSticker)
     }
 
     private class ImageLookup(dex: DexKitBridge, loader: ClassLoader, messageClass: Class<*>) {
@@ -290,10 +253,7 @@ internal class WeChatMedia(dex: DexKitBridge, loader: ClassLoader, private val r
     }
 
     companion object {
-        private const val MAX_INPUT = 8 * 1024 * 1024
         private val worker = Executors.newFixedThreadPool(2)
-        private val previewLock = Any()
-        private val ANIMATED_FORMATS = setOf("image/gif", "image/webp")
         private val md5Pattern = Regex("[a-fA-F0-9]{32}")
         private val stickerAttr = Regex("""\bmd5=["']([a-fA-F0-9]{32})["']""")
         private val stickerTag = Regex("""<md5>\s*([a-fA-F0-9]{32})\s*</md5>""")
@@ -301,15 +261,5 @@ internal class WeChatMedia(dex: DexKitBridge, loader: ClassLoader, private val r
         internal fun stickerId(text: String): String? =
             text.trim().takeIf(md5Pattern::matches)
                 ?: (stickerAttr.find(text) ?: stickerTag.find(text))?.groupValues?.get(1)
-
-        private fun mime(b: ByteArray): String? = when {
-            b.size < 12 -> null
-            b[0] == 0xff.toByte() && b[1] == 0xd8.toByte() -> "image/jpeg"
-            b[0] == 0x89.toByte() && b.copyOfRange(1, 4).decodeToString() == "PNG" -> "image/png"
-            b.copyOfRange(0, 3).decodeToString() == "GIF" -> "image/gif"
-            b.copyOfRange(0, 4).decodeToString() == "RIFF" &&
-                b.copyOfRange(8, 12).decodeToString() == "WEBP" -> "image/webp"
-            else -> null
-        }
     }
 }

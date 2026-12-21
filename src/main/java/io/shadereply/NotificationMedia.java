@@ -163,10 +163,11 @@ final class NotificationMedia {
         }
     }
 
-    private static boolean isPreview(Notification.MessagingStyle.Message message) {
+    static boolean isPreview(Notification.MessagingStyle.Message message) {
         Uri uri = message.getDataUri();
         return message.getExtras().getBoolean(PREVIEW) && uri != null && "content".equals(uri.getScheme())
-                && "com.tencent.mm.external.fileprovider".equals(uri.getAuthority())
+                && ("com.tencent.mm.external.fileprovider".equals(uri.getAuthority())
+                    || "com.tencent.mobileqq.external.fileprovider".equals(uri.getAuthority()))
                 && uri.getPathSegments().contains("shadereply-previews");
     }
 

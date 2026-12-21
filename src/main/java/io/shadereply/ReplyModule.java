@@ -474,6 +474,11 @@ public final class ReplyModule extends XposedModule {
             log(Log.WARN, TAG, "Banner touch timeout reset unavailable", error);
         }
         installHistoryExpandClick(loader);
+        try {
+            installShadeSender(loader, status, content);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            log(Log.WARN, TAG, "Shade sender animation unavailable", error);
+        }
         installBanner(loader, SYSTEM_UI + ".statusbar.notification.headsup.HeadsUpTouchHelper");
         installBanner(loader, OPLUS_HEADS_UP_TOUCH);
         try {
@@ -2988,6 +2993,48 @@ public final class ReplyModule extends XposedModule {
         }), floating);
     }
 
+    private void installShadeSender(ClassLoader loader, String status, Class<?> content)
+            throws ReflectiveOperationException {
+        Class<?> helper = loader.loadClass(status + "ViewTransformationHelper");
+        Class<?> transformable = loader.loadClass(status + "TransformableView");
+        String wrappers = status + "notification.row.wrapper.";
+        Class<?> header = loader.loadClass(wrappers + "NotificationHeaderViewWrapper");
+        Field owner = field(loader.loadClass(wrappers + "NotificationViewWrapper"), "mRow");
+        Field transformation = field(header, "mTransformationHelper");
+        Field animation = field(helper, "mViewTransformationAnimation");
+        Method contracted = method(content, "getContractedChild");
+        Method contractedWrapper = method(content, "getContractedWrapper");
+        Method expandedWrapper = method(content, "getExpandedWrapper");
+
+        // Both the timed click animation and the interactive drag dispatch this overload.
+        hook(method(helper, "transformFrom", transformable, float.class)).intercept(chain -> {
+            Object result = chain.proceed();
+            Object source = chain.getArg(0);
+            if (!header.isInstance(source)) return result;
+            guarded(() -> {
+                Object row = owner.get(source);
+                if (row == null || privateRow.getBoolean(row) || (boolean) isHeadsUp.invoke(row)) return;
+                if (!(getLayout.invoke(row) instanceof ViewGroup host)) return;
+                Object small = contractedWrapper.invoke(host);
+                Object large = expandedWrapper.invoke(host);
+                boolean expanding = source == small;
+                if (!expanding && source != large) return;
+                Object target = expanding ? large : small;
+                if (!header.isInstance(target) || transformation.get(target) != chain.getThisObject()) return;
+                Object entry = getEntry.invoke(row);
+                if (entry == null || !(getSbn.invoke(entry) instanceof StatusBarNotification sbn)) return;
+                Notification notification = sbn.getNotification();
+                if (NotificationDiagnostics.revision(notification) == null) return;
+                if (contracted.invoke(host) instanceof View compact && getChild.invoke(host) instanceof View expanded) {
+                    ShadeSenderTransition.update(host, compact, expanded,
+                            notification.extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION),
+                            expanding, (float) chain.getArg(1), (ValueAnimator) animation.get(chain.getThisObject()));
+                }
+            });
+            return result;
+        });
+    }
+
     private void installHistoryExpandClick(ClassLoader loader) {
         try {
             Class<?> listener = loader.loadClass(rowType.getName() + "$1");
@@ -2999,11 +3046,15 @@ public final class ReplyModule extends XposedModule {
                 boolean wasExpanded = isHistoryExpanded(row, isExpanded);
                 Object result = chain.proceed();
                 if (!wasExpanded) guarded(() -> {
-                    if (isHistoryExpanded(row, isExpanded) && candidate(row) != null) {
-                        Object layout = getLayout.invoke(row);
-                        if (layout != null)
-                            revealHistory((View) getChild.invoke(layout), (View) getEditor.invoke(layout));
-                    }
+                    if (!isHistoryExpanded(row, isExpanded)) return;
+                    Candidate target = candidate(row);
+                    if (target == null) return;
+                    // The shade already animates the history, including the sender, in both directions.
+                    if (!(boolean) isHeadsUp.invoke(row)
+                            && NotificationDiagnostics.revision(target.notification().getNotification()) != null) return;
+                    Object layout = getLayout.invoke(row);
+                    if (layout != null)
+                        revealHistory((View) getChild.invoke(layout), (View) getEditor.invoke(layout));
                 });
                 return result;
             });
