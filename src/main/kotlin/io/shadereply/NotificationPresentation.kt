@@ -39,6 +39,15 @@ internal fun Notification.conversationBuilder(
         .setStyle(style)
 }
 
+/** Existing posts can update their conversation silently without affecting a new chat's first alert. */
+internal fun Notification.Builder.setOnlyAlertOnceForConversationUpdate(
+    previous: Notification?,
+    conversation: String,
+    conversationExtra: String,
+): Notification.Builder = apply {
+    if (previous?.extras?.getString(conversationExtra) == conversation) setOnlyAlertOnce(true)
+}
+
 /** Render the preview from an independent snapshot. Android 15 can retain its extras in the view. */
 @Suppress("DEPRECATION")
 internal fun Notification.Builder.buildConversation(context: Context): Notification {

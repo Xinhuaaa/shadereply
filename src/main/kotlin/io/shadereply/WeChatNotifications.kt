@@ -581,7 +581,8 @@ internal object WeChatNotifications {
             remember(talker, History(revision, messages))
             messages
         }
-        return source.conversationBuilder(context, self, entries, group, title).apply {
+        return source.conversationBuilder(context, self, entries, group, title)
+            .setOnlyAlertOnceForConversationUpdate(previousForChat, conversation, CONVERSATION).apply {
             icon?.let(::setLargeIcon)
             extras.putString(CONVERSATION, conversation)
             extras.putString(REVISION, revision)

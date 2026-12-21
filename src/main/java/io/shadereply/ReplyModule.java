@@ -136,11 +136,21 @@ public final class ReplyModule extends XposedModule {
         float sidewaysBlur;
 
         NotificationGesture(Candidate target, MotionEvent down, GestureConfig settings, int pullDp) {
+            this(target, down, settings, pullDp, true);
+        }
+
+        NotificationGesture(Candidate target, MotionEvent down, GestureConfig settings, int pullDp,
+                boolean allowPull) {
             this(target.row(), target.notification().getKey(), down, settings, pullDp,
-                    NotificationDiagnostics.revision(target.notification().getNotification()));
+                    NotificationDiagnostics.revision(target.notification().getNotification()), allowPull);
         }
 
         NotificationGesture(View row, String key, MotionEvent down, GestureConfig settings, int pullDp, String trace) {
+            this(row, key, down, settings, pullDp, trace, true);
+        }
+
+        NotificationGesture(View row, String key, MotionEvent down, GestureConfig settings, int pullDp,
+                String trace, boolean allowPull) {
             this.row = row;
             this.key = key;
             this.trace = trace;
@@ -148,7 +158,7 @@ public final class ReplyModule extends XposedModule {
             this.y = down.getRawY();
             this.peakY = this.y;
             this.downTime = down.getDownTime();
-            this.pullEnabled = settings.pull();
+            this.pullEnabled = allowPull && settings.pull();
             this.holdMs = settings.hold() ? settings.holdMs() : 0;
             this.slop = ViewConfiguration.get(row.getContext()).getScaledTouchSlop();
             this.previewStart = slop;
@@ -2462,10 +2472,12 @@ public final class ReplyModule extends XposedModule {
                 Candidate target = candidate(row);
                 if (target == null) return;
                 GestureConfig settings = config;
-                if (!settings.hold() && !settings.pull()) return;
+                // A downward drag is the native expand gesture in the notification shade. Keep
+                // that behavior intact and open reply there only from the dedicated long press.
+                if (!settings.hold()) return;
                 if (activeEditor(row) != null) return;
                 NotificationGesture gesture = new NotificationGesture(target, event, settings,
-                        settings.shadeDp());
+                        settings.shadeDp(), false);
                 gesture.hold = () -> {
                     if (shadeGesture == gesture && !gesture.handled) {
                         gesture.handled = tryShadeReply(gesture, false);

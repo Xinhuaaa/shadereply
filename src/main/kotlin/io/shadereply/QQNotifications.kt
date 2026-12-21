@@ -777,6 +777,8 @@ internal object QQNotifications {
         } else null
 
         val manager = context.getSystemService(NotificationManager::class.java) ?: return null
+        val previousForConversation = active(manager, tag, id)
+            ?.takeIf { it.extras?.getString(CONVERSATION) == key }
         val restored = conversationHistory(manager, key)
         val entries = synchronized(stateLock) {
             val previous = normalize(history[talker]?.messages ?: restored)
@@ -796,7 +798,8 @@ internal object QQNotifications {
             next
         }
 
-        return source.conversationBuilder(context, self, entries, group, conversation).apply {
+        return source.conversationBuilder(context, self, entries, group, conversation)
+            .setOnlyAlertOnceForConversationUpdate(previousForConversation, key, CONVERSATION).apply {
             icon?.let(::setLargeIcon)
             // QQ puts "(N条新消息)" in the title, which the conversation name strips. Surface it as
             // the card's sub text instead of letting the information disappear.

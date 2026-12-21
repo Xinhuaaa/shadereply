@@ -105,6 +105,26 @@ class NotificationPresentationTest {
         assertEquals(image, rebuilt.first().dataUri)
     }
 
+    @Test
+    fun updatesSameConversationWithoutAlertingAgain() {
+        val first = Message("first message", 1L, sender)
+        val previous = newCard().setStyle(MessagingStyle(self).addMessage(first)).build().apply {
+            extras.putString("conversation", "chat-a")
+        }
+        val next = Message("new message", 2L, sender)
+        val updated = previous.conversationBuilder(context, self, listOf(first, next))
+            .setOnlyAlertOnceForConversationUpdate(previous, "chat-a", "conversation")
+            .buildConversation(context).roundTrip()
+
+        assertTrue(updated.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+        assertEquals(listOf("first message", "new message"), updated.conversationMessages().map { it.text.toString() })
+
+        val newConversation = newCard()
+            .setOnlyAlertOnceForConversationUpdate(previous, "chat-b", "conversation")
+            .build()
+        assertFalse(newConversation.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+    }
+
     @Suppress("DEPRECATION")
     @Test
     fun keepsRepeatedMessagesAndReplyAction() {

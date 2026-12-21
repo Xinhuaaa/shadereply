@@ -172,9 +172,9 @@ class GestureSettingsActivity : ComponentActivity() {
             )
             RowDivider()
             val gestures = when {
-                settings.hold() && settings.pull() -> "长按、下拉"
+                settings.hold() && settings.pull() -> "长按、横幅下拉"
                 settings.hold() -> "长按"
-                settings.pull() -> "下拉"
+                settings.pull() -> "横幅下拉"
                 else -> "已关闭"
             }
             ArrowPreference(title = Page.GESTURES.title, statusText = gestures, onClick = { open(Page.GESTURES) })
@@ -370,7 +370,8 @@ class GestureSettingsActivity : ComponentActivity() {
     private fun PullSettings() {
         Group {
             SwitchPreference(
-                title = "下拉回复", checked = settings.pull(),
+                title = "横幅下拉回复", checked = settings.pull(),
+                summary = "通知栏卡片使用长按回复，下拉用于展开通知",
                 onCheckedChange = {
                     update(pull = it)
                     saveGestures()
@@ -379,9 +380,6 @@ class GestureSettingsActivity : ComponentActivity() {
             RowDivider()
             DistanceSlider("横幅下拉距离", "dp", settings.bannerDp(), GestureConfig.BANNER_MIN,
                 GestureConfig.BANNER_MAX, 1, settings.pull()) { update(banner = it) }
-            RowDivider()
-            DistanceSlider("通知栏卡片下拉距离", "dp", settings.shadeDp(), GestureConfig.SHADE_MIN,
-                GestureConfig.SHADE_MAX, 1, settings.pull()) { update(shade = it) }
         }
     }
 
